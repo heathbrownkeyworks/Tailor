@@ -3,6 +3,7 @@
 #include "events/SituationHandler.h"
 #include "events/SituationHelmets.h"
 #include "outfit/OutfitAssignments.h"
+#include "player/PlayerPack.h"
 #include "player/PlayerRecord.h"
 #include "player/PlayerWardrobe.h"
 #include "wig/WigAssignments.h"
@@ -20,6 +21,9 @@ namespace Tailor::Player
         // Mod API overrides, NPCs included.
         constexpr std::uint32_t kOverridesRecord = 'OVRD';
         constexpr std::uint32_t kOverridesRecordVersion = 1;
+        // Pieces taken from the player's pack and not yet saved into an outfit: that save's inventory lacks them.
+        constexpr std::uint32_t kPackRecord = 'PACK';
+        constexpr std::uint32_t kPackRecordVersion = 1;
 
         void Save(SKSE::SerializationInterface* serialization)
         {
@@ -36,6 +40,12 @@ namespace Tailor::Player
             const auto overrides = ModOverrides::GetSingleton().Save();
             if (!serialization->WriteRecord(kOverridesRecord, kOverridesRecordVersion, overrides.data(), static_cast<std::uint32_t>(overrides.size()))) {
                 logger::error("Co-save: could not write the mod API overrides record");
+            }
+            // Written only while pieces are held; a missing record is the normal case.
+            if (const auto pack = PlayerPack::GetSingleton().Save(); !pack.empty()) {
+                if (!serialization->WriteRecord(kPackRecord, kPackRecordVersion, pack.data(), static_cast<std::uint32_t>(pack.size()))) {
+                    logger::error("Co-save: could not write the pack record");
+                }
             }
         }
 
@@ -67,6 +77,19 @@ namespace Tailor::Player
                         continue;
                     }
                     ModOverrides::GetSingleton().Load(payload, serialization);
+                    continue;
+                }
+                if (type == kPackRecord) {
+                    if (version > kPackRecordVersion) {
+                        logger::warn("Co-save: pack record version {} is newer than this build; skipped", version);
+                        continue;
+                    }
+                    std::string payload(length, '\0');
+                    if (serialization->ReadRecordData(payload.data(), length) != length) {
+                        logger::error("Co-save: the pack record is truncated");
+                        continue;
+                    }
+                    PlayerPack::GetSingleton().Load(payload);
                     continue;
                 }
                 if (type != kPlayerRecord) continue;
@@ -103,6 +126,7 @@ namespace Tailor::Player
             SituationHandler::GetSingleton()->ImportPlayerWakeUp({});
             SituationHelmets::GetSingleton().Clear();
             ModOverrides::GetSingleton().ClearAll();
+            PlayerPack::GetSingleton().Clear();
         }
     }
 

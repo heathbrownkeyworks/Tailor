@@ -37,7 +37,7 @@ namespace Tailor::Preview
     // free camera saves the switches as it starts, turns every control on, and puts its saved copy
     // back as it ends. A switch another mod held off for a moment as the preview started would then
     // stay off after Tailor closes: Better Third Person Selection turns wheel zoom off while Shift,
-    // the first key of Tailor's Shift+Z, is held.
+    // the first key of Tailor's Shift+X, is held.
     template<class Camera, class Controls> void ToggleFreeCameraKeepingControls(Camera& camera, Controls* controls)
     {
         std::uint32_t enabled = 0, stored = 0;
@@ -163,6 +163,15 @@ namespace Tailor::Preview
             y * fit.distance - x * fit.lateral, -fit.vertical, heading};
     }
 
+    // The page reports a rectangle of width 0 on a narrow stage, where the wide and split layouts leave no clear area.
+    // Such a rectangle means "no preview": the host unframes the NPC (ending the session as a target switch does)
+    // until a wider one arrives, instead of ignoring it and leaving them framed behind the panels. The threshold is
+    // the one ViewportRect::IsValid refuses for the session itself; a NaN is neither, and IsValid drops it.
+    [[nodiscard]] constexpr bool HidesPreview(float width, float height) noexcept
+    {
+        return width < 0.05f || height < 0.05f;
+    }
+
     // Inputs are normalized HTML bounds and the world camera frustum tangents.
     // Keeping both in full-screen coordinates avoids double-applying viewport
     // scaling (the tiny actor at the bottom of the former snapshot preview).
@@ -207,9 +216,9 @@ namespace Tailor::Preview
         return state == WeaponState::kWantToDraw || state == WeaponState::kDrawing || state == WeaponState::kDrawn;
     }
 
-    // What the player's preview hides: weapons drawn or sheathed, the ammunition in the quiver and
-    // a held torch. Never armor, shields included: outfits can include a shield.
-    template<class FormType> [[nodiscard]] constexpr bool HiddenInPlayerPreview(FormType type) noexcept
+    // What a preview hides on its target, the player or an NPC: weapons drawn or sheathed, the
+    // ammunition in the quiver and a held torch. Never armor, shields included: outfits can include a shield.
+    template<class FormType> [[nodiscard]] constexpr bool HiddenInPreview(FormType type) noexcept
     {
         return type == FormType::Weapon || type == FormType::Ammo || type == FormType::Light;
     }
@@ -221,12 +230,12 @@ namespace Tailor::Preview
         return !boundWeaponHeld && WeaponsOut(state);
     }
 
-    // Nodes the player's preview hides by name, besides biped parts: a drawn weapon's scabbard
+    // Nodes a preview hides on its target by name, besides biped parts: a drawn weapon's scabbard
     // (Scb, and ScbLeft from dual-sheath mods) and the weapon, quiver and torch displays of
     // Immersive Equipment Displays ("OBJECT WEAPON [...]", "OBJECT AMMO [...]", "OBJECT LIGHT
     // [...]"). IED's shield, armor and misc displays stay. Node names match regardless of case,
     // as the game's own lookups do.
-    [[nodiscard]] constexpr bool HiddenNodeInPlayerPreview(std::string_view name) noexcept
+    [[nodiscard]] constexpr bool HiddenNodeInPreview(std::string_view name) noexcept
     {
         const auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; };
         const auto startsWith = [&](std::string_view prefix) {

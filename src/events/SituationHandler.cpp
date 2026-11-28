@@ -2,6 +2,7 @@
 #include "api/ModApi.h"
 #include "api/ModApiPolicy.h"
 #include "api/ModOverrides.h"
+#include "events/DressAuditPolicy.h"
 #include "events/HideSettingsPolicy.h"
 #include "events/LocationSituationPolicy.h"
 #include "events/RandomOutfitPolicy.h"
@@ -722,6 +723,23 @@ std::vector<RE::FormID> SituationHandler::ForgetOutfit(int outfitId)
     return {actorIds.begin(), actorIds.end()};
 }
 
+void SituationHandler::ForgetDress(RE::FormID actorId)
+{
+    const auto applied = _appliedOutfitIds.find(actorId);
+    const std::optional<int> previousId = applied != _appliedOutfitIds.end()
+        ? std::optional{applied->second} : std::nullopt;
+    ClearCachedSituation(actorId);
+    // Keep the last actual selection available for a first water snapshot.
+    // Clearing the situation cache is sufficient to force normal reapplication.
+    if (previousId) _appliedOutfitIds[actorId] = *previousId;
+    if (auto it = _swimmingOverrides.find(actorId); it != _swimmingOverrides.end()) {
+        it->second.appliedId = 0;
+    }
+    if (auto it = _adventuringOverrides.find(actorId); it != _adventuringOverrides.end()) {
+        it->second.appliedId = 0;
+    }
+}
+
 void SituationHandler::ForceApplyForSituation(RE::Actor* actor)
 {
     if (!actor) {
@@ -737,20 +755,32 @@ void SituationHandler::ForceApplyForSituation(RE::Actor* actor)
         return;
     }
     logger::info("ForceApplyForSituation: forcing re-evaluation for {}", actor->GetDisplayFullName());
-    const auto applied = _appliedOutfitIds.find(actor->GetFormID());
-    const std::optional<int> previousId = applied != _appliedOutfitIds.end()
-        ? std::optional{applied->second} : std::nullopt;
-    ClearCachedSituation(actor->GetFormID());
-    // Keep the last actual selection available for a first water snapshot.
-    // Clearing the situation cache is sufficient to force normal reapplication.
-    if (previousId) _appliedOutfitIds[actor->GetFormID()] = *previousId;
-    if (auto it = _swimmingOverrides.find(actor->GetFormID()); it != _swimmingOverrides.end()) {
-        it->second.appliedId = 0;
-    }
-    if (auto it = _adventuringOverrides.find(actor->GetFormID()); it != _adventuringOverrides.end()) {
-        it->second.appliedId = 0;
-    }
+    ForgetDress(actor->GetFormID());
     ApplyForSituation(actor);
+}
+
+bool SituationHandler::OnDressAudited(RE::ActorHandle handle, RE::FormID actorId, bool complete, bool automatic)
+{
+    // The equipment audit's verdict a second after a dress (Tailor::Situations::JudgeDressAudit): unworn pieces
+    // after an automatic dress mean it didn't take (a dress made as an actor loads in can be undone by the
+    // engine's own equipment pass), so it is forgotten and made again, kDressRetries times in a row at most.
+    const auto run = _dressRetries.find(actorId);
+    const auto verdict = Tailor::Situations::JudgeDressAudit(complete, automatic, run != _dressRetries.end() ? run->second : 0);
+    if (verdict.retries == 0) _dressRetries.erase(actorId);
+    else _dressRetries[actorId] = verdict.retries;
+    const auto ref = handle.get();
+    const char* name = ref ? ref->GetDisplayFullName() : "an NPC";
+    if (verdict.giveUp) {
+        logger::warn("SituationHandler: {}'s outfit pieces stayed unworn after {} re-dresses; left as the engine dressed them",
+            name, Tailor::Situations::kDressRetries);
+    }
+    if (verdict.forget) {
+        logger::info("SituationHandler: {}'s outfit pieces were not on a second after the dress; dressing them again ({}/{})",
+            name, verdict.retries, Tailor::Situations::kDressRetries);
+    }
+    if (verdict.forget) ForgetDress(actorId);
+    if (verdict.retry) ScheduleDressRetry(handle, Tailor::Situations::kDressRetryDelay);
+    return verdict.retry;
 }
 
 void SituationHandler::ResetForGameLoad()
@@ -767,6 +797,7 @@ void SituationHandler::ResetForGameLoad()
     _currentSituations.clear();
     _wigSituations.clear();
     _appliedOutfitIds.clear();
+    _dressRetries.clear();
     _automaticRetryCounts.clear();
     _automaticRetryPending.clear();
     _randomStates.clear();
@@ -844,6 +875,8 @@ void SituationHandler::PollSleepStates()
     });
     // The weather turns for everyone at once: their re-dresses are spread 50 ms apart.
     std::vector<RE::ActorHandle> coldChanges;
+    // Freshly loaded actors settle before their first dress (Tailor::Situations::kArrivalSettle), 50 ms apart too.
+    std::vector<RE::ActorHandle> arrivals;
     for (auto id : actorIds) {
         auto* actor = RE::TESForm::LookupByID<RE::Actor>(id);
         if (!actor || !actor->Is3DLoaded() || actor->IsPlayerRef() || actor->IsDead()) {
@@ -875,7 +908,13 @@ void SituationHandler::PollSleepStates()
             GetCachedSituation(id) == OutfitSituation::Warm, cold,
             _swimmingOverrides.contains(id) || _adventuringOverrides.contains(id));
         if (coldSeen.record) _observedColdStates[id] = cold;
-        if (wasSleeping != sleeping || wasInWater != inWater || _swimmingOverrides.contains(id) ||
+        if (combatInserted && !_swimmingOverrides.contains(id) && !_adventuringOverrides.contains(id)) {
+            // The poll's first look at them since they loaded: a dress made as an actor loads in can be undone by
+            // the engine's own equipment pass (nine of nine pieces unworn a second later in the 2026-11-06 log),
+            // so they settle first; the states recorded above hold meanwhile, so nothing dresses them twice.
+            logger::info("SituationHandler: {} has loaded; dressing them once they have settled", actor->GetDisplayFullName());
+            arrivals.push_back(actor->GetHandle());
+        } else if (wasSleeping != sleeping || wasInWater != inWater || _swimmingOverrides.contains(id) ||
             combatChanged || _adventuringOverrides.contains(id)) {
             if (combatChanged) {
                 logger::info("SituationHandler: {} combat state={}", actor->GetDisplayFullName(), inCombat);
@@ -897,6 +936,11 @@ void SituationHandler::PollSleepStates()
     for (const auto handle : coldChanges) {
         ScheduleDelayedActorEval(handle, std::chrono::milliseconds(delay));
         delay += 50;
+    }
+    long long settle = 0;
+    for (const auto handle : arrivals) {
+        ScheduleDelayedActorEval(handle, Tailor::Situations::kArrivalSettle + std::chrono::milliseconds(settle));
+        settle += 50;
     }
     UpdateSituationWeapons(actorIds);
     UpdateSituationHelmets(actorIds);
@@ -1047,6 +1091,24 @@ void SituationHandler::ScheduleDelayedActorEval(RE::ActorHandle handle, std::chr
         std::this_thread::sleep_for(delay);
         SKSE::GetTaskInterface()->AddTask([handle, generation]() {
             if (generation != sSituationGeneration.load()) return;
+            auto ptr = handle.get();
+            if (!ptr) return;
+            auto* actor = ptr.get();
+            if (!actor->Is3DLoaded()) return;
+            SituationHandler::GetSingleton()->ApplyForSituation(actor);
+        });
+    }).detach();
+}
+
+void SituationHandler::ScheduleDressRetry(RE::ActorHandle handle, std::chrono::milliseconds delay)
+{
+    const auto generation = sSituationGeneration.load();
+    std::thread([handle, delay, generation]() {
+        std::this_thread::sleep_for(delay);
+        SKSE::GetTaskInterface()->AddTask([handle, generation]() {
+            if (generation != sSituationGeneration.load()) return;
+            // Under the open interface the poll, which waits for Tailor to close, dresses them instead.
+            if (TailorUI::GetSingleton().IsOpen()) return;
             auto ptr = handle.get();
             if (!ptr) return;
             auto* actor = ptr.get();

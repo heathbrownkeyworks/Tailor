@@ -1,4 +1,5 @@
 #include "wig/WigManager.h"
+#include "DelayedTask.h"
 #include "wig/WigEquipment.h"
 #include "wig/WigInventory.h"
 #include "events/SituationHandler.h"
@@ -1089,13 +1090,11 @@ void WigManager::ScheduleHairColorDefers(RE::ActorHandle handle, uint8_t r, uint
         gen = ++_hairColorGeneration[actorId];
     }
 
+    // One shared timer thread waits out every delay (DelayedTask.h); a thread per delay was ~4,000 thread creations
+    // in two seconds in a tester's trace (2026-11-28). Delays, generations and the task body are unchanged.
     for (auto delaySecs : delays) {
-        std::thread([this, handle, r, g, b, delaySecs, actorId, gen]() {
-            if (delaySecs > 0) {
-                std::this_thread::sleep_for(std::chrono::seconds(delaySecs));
-            }
-
-            SKSE::GetTaskInterface()->AddTask([this, handle, r, g, b, delaySecs, actorId, gen]() {
+        Tailor::Delayed::AddTask(std::chrono::seconds(std::max(delaySecs, 0)),
+            [this, handle, r, g, b, delaySecs, actorId, gen]() {
                 if (actorId) {
                     std::lock_guard lock(_mutex);
                     if (_hairColorGeneration[actorId] != gen) {
@@ -1117,7 +1116,6 @@ void WigManager::ScheduleHairColorDefers(RE::ActorHandle handle, uint8_t r, uint
                         r, g, b, actor->GetDisplayFullName(), delaySecs);
                 }
             });
-        }).detach();
     }
 }
 
@@ -1131,13 +1129,10 @@ void WigManager::ScheduleActorHairRetint(RE::ActorHandle handle, std::initialize
         gen = ++_hairRetintGeneration[actorId];
     }
 
+    // The shared timer thread, as in ScheduleHairColorDefers.
     for (auto delaySecs : delays) {
-        std::thread([this, handle, delaySecs, actorId, gen]() {
-            if (delaySecs > 0) {
-                std::this_thread::sleep_for(std::chrono::seconds(delaySecs));
-            }
-
-            SKSE::GetTaskInterface()->AddTask([this, handle, actorId, gen]() {
+        Tailor::Delayed::AddTask(std::chrono::seconds(std::max(delaySecs, 0)),
+            [this, handle, actorId, gen]() {
                 if (actorId) {
                     std::lock_guard lock(_mutex);
                     if (_hairRetintGeneration[actorId] != gen) {
@@ -1156,7 +1151,6 @@ void WigManager::ScheduleActorHairRetint(RE::ActorHandle handle, std::initialize
 
                 RetintActorHair(actor);
             });
-        }).detach();
     }
 }
 
@@ -1298,6 +1292,17 @@ bool WigManager::ResolveHairTint(RE::Actor* actor, RE::NiColor& out) const
         return false;
     }
 
+    // 0) The color the Custom colors wheel is showing on them, while the hair editor is open. Never a child's.
+    {
+        std::lock_guard lock(_mutex);
+        if (_hairColorPreview && _hairColorPreview->actorId == actor->GetFormID() && !actor->IsChild()) {
+            out.red   = static_cast<float>(_hairColorPreview->r) / 128.0f;
+            out.green = static_cast<float>(_hairColorPreview->g) / 128.0f;
+            out.blue  = static_cast<float>(_hairColorPreview->b) / 128.0f;
+            return true;
+        }
+    }
+
     // 1) Tailor custom color, if set. Never a child's: Tailor doesn't color them, and the color an earlier build
     //    gave one is taken off at their release.
     auto state = WigAssignments::GetSingleton().GetState(actor->GetFormID());
@@ -1384,6 +1389,9 @@ bool WigManager::ConfirmHairColor(RE::Actor* actor, uint8_t r, uint8_t g, uint8_
     if (!actor) {
         return false;
     }
+
+    // A color on the wheel is no longer what they are shown in: the chosen color is.
+    EndHairColorPreview(false);
 
     auto actorId = actor->GetFormID();
     auto& assignments = WigAssignments::GetSingleton();
@@ -1477,8 +1485,56 @@ bool WigManager::ApplyHairColor(RE::Actor* actor, uint8_t r, uint8_t g, uint8_t 
     return true;
 }
 
+bool WigManager::PreviewHairColor(RE::Actor* actor, uint8_t r, uint8_t g, uint8_t b)
+{
+    if (!actor || actor->IsChild() || !actor->Is3DLoaded()) {
+        return false;
+    }
+
+    const auto actorId = actor->GetFormID();
+    bool onSomeoneElse = false;
+    {
+        std::lock_guard lock(_mutex);
+        onSomeoneElse = _hairColorPreview && _hairColorPreview->actorId != actorId;
+    }
+    if (onSomeoneElse) {
+        EndHairColorPreview();
+    }
+    {
+        std::lock_guard lock(_mutex);
+        _hairColorPreview = HairColorPreview{actorId, actor->GetHandle(), r, g, b};
+    }
+
+    // A tint on the model and nothing else: no assignment, no save, and the NPC's record keeps its color,
+    // so nothing is left behind when the preview ends. RetintActorHair, never UpdateHairColor().
+    RetintActorHair(actor);
+    return true;
+}
+
+void WigManager::EndHairColorPreview(bool retint)
+{
+    RE::ActorHandle handle;
+    {
+        std::lock_guard lock(_mutex);
+        if (!_hairColorPreview) {
+            return;
+        }
+        handle = _hairColorPreview->handle;
+        _hairColorPreview.reset();
+    }
+    if (!retint) {
+        return;
+    }
+    // Their saved color if they have one, else their own: what ResolveHairTint gives without a preview.
+    if (auto actor = handle.get()) {
+        RetintActorHair(actor.get());
+    }
+}
+
 bool WigManager::ResetHairColor(RE::Actor* actor)
 {
+    // Reset is a choice, as a confirmed color is: the wheel's color goes with it.
+    EndHairColorPreview(false);
     if (actor && actor->IsPlayerRef()) return ResetPlayerHairColor(actor);
     if (!actor) {
         return false;

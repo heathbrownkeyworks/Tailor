@@ -16,7 +16,8 @@ public:
     static TailorUI& GetSingleton();
 
     void Initialize();
-    void OnNativeMenuShown();
+    // The host has entered UI mode on Tailor's view (game thread): the target checks, the state the page needs, the preview.
+    void OnHostShown();
     void Dispatch(std::string name, std::string data, std::uint64_t openGeneration);
     std::uint64_t OpenGeneration() const { return _previewOpenGeneration.load(); }
     void Toggle();
@@ -27,12 +28,16 @@ public:
     void SwitchTarget();
     bool IsOpen() const;
     bool HasFocus() const;
+    // Every frame while open (the Cursor Menu hook), with or without a preview: lost focus closes Tailor once.
+    void PollFocus();
     void SendPreviewState();
     void ShowEquipmentWarning(RE::Actor* actor, std::string_view message);
     // A red toast: a change to outfits or categories that was refused, or couldn't be saved.
     void ShowLibraryProblem(std::string_view message);
-    // The HUD message when an error closes Tailor: an action that threw (QueueOpenAction) or a frame whose drawing threw
-    // (ImGuiHost::DrawFrame).
+    // Pieces taken from the pack went back: a toast while the page is open, else a HUD message. Nothing for 0.
+    static void NotePiecesReturned(int count);
+    // The HUD message when an error closes Tailor: an action that threw (QueueOpenAction) or a page error the host
+    // reports (MagelightHost::OnEvent, ConsoleMessage).
     static constexpr const char* kClosedAfterError = "Tailor closed after an error. See Tailor.log.";
 
     // --- Outfit C++ → JS ---
@@ -44,6 +49,8 @@ public:
     void SendArmorPlugins();
     void SendArmorForPlugin(const std::string& plugin);
     void SendOutfitData(int outfitId);
+    // The player's pack (tailorSetPackArmor). `refused` names a piece a take found gone. Game thread only.
+    void SendPackArmor(const ArmorItem* refused = nullptr);
     void SendAllCategories();
     void SendSituationData();
     void SendOutfitUsage(int outfitId);
@@ -97,6 +104,10 @@ private:
     // their own thread, while writes happen on the game thread.
     std::atomic<bool> _isOpen{false};
     std::atomic<std::uint64_t> _previewOpenGeneration{0};
+    // The page reported no clear area (a narrow stage), so the preview session was ended until a real rectangle arrives.
+    bool _previewHidden = false;
+    // PollFocus has queued the close for this open; the next open clears it.
+    std::atomic<bool> _focusCloseQueued{false};
     std::optional<float> _originalTimeScale;
     std::set<std::string> _blacklist;     // outfit blacklist
     std::set<std::string> _wigBlacklist;  // wig blacklist

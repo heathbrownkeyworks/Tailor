@@ -1,10 +1,13 @@
 #include "preview/TailorPreviewSession.h"
+#include "compat/SmoothCamCameraHook.h"
 #include "compat/SmoothCamCompat.h"
 #include "events/SituationWeapons.h"
 #include "ui/TailorUI.h"
+#include <Windows.h>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <filesystem>
 #include <utility>
 
 namespace Tailor::Preview
@@ -12,6 +15,64 @@ namespace Tailor::Preview
     namespace
     {
         constexpr float kStageFOV = 55.0f;
+        constexpr const char* kCameraWaitMessage =
+            "The live preview is waiting for the camera to return to first or third person.";
+        constexpr const char* kSmoothCamMessage =
+            "The live preview is off: SmoothCam did not hand over the camera. Everything else works.";
+        constexpr const char* kSetupMessage =
+            "The live preview could not start. Everything else works. Tailor.log says why.";
+        constexpr const char* kBackdropMessage =
+            "The live preview is off: the game can't find Tailor's backdrop. Check that Tailor.esp is enabled and Tailor.bsa is installed.";
+        constexpr const char* kCameraLostMessage =
+            "The live preview stopped: the camera left the preview. Reopen Tailor to try again.";
+
+        // Diagnostics for the camera Tailor finds in an unexpected state (2026-11-15 reports: camera state 3, the
+        // free camera, at every open beside Improved Camera NG, cause unproven). Module names say which plugin
+        // owns a camera state or entered the free camera, so the next log names it.
+        std::string ModuleOf(const void* address)
+        {
+            HMODULE module = nullptr;
+            if (!address || !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                    GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, static_cast<LPCWSTR>(address), &module) || !module) {
+                return std::format("{:X}", reinterpret_cast<std::uintptr_t>(address));
+            }
+            wchar_t path[MAX_PATH]{};
+            const auto name = GetModuleFileNameW(module, path, MAX_PATH) ?
+                std::filesystem::path(path).filename().string() : std::string("?");
+            return std::format("{}+{:X}", name, reinterpret_cast<std::uintptr_t>(address) - reinterpret_cast<std::uintptr_t>(module));
+        }
+
+        std::string DescribeCameraState(RE::PlayerCamera* camera)
+        {
+            auto* state = camera && camera->currentState ? camera->currentState.get() : nullptr;
+            if (!state) return "none";
+            const auto id = static_cast<std::uint32_t>(state->id);
+            const auto& states = camera->GetRuntimeData().cameraStates;
+            const bool gameSlot = id < std::size(states) && states[id].get() == state;
+            return std::format("{} ({}, vtable {}, free camera={})", id,
+                gameSlot ? "the game's own state" : "NOT the game's state for that number",
+                ModuleOf(*reinterpret_cast<void* const*>(state)), camera->IsInFreeCameraMode());
+        }
+
+        // Set while Tailor itself starts the free camera, so the hook below logs only the entries of others.
+        std::atomic<bool> tailorStartsFreeCamera{false};
+        std::atomic<int> freeCameraEntriesLogged{0};
+
+        struct FreeCameraBeginHook
+        {
+            static void thunk(RE::TESCameraState* state)
+            {
+                func(state);
+                if (tailorStartsFreeCamera.load() || freeCameraEntriesLogged.fetch_add(1) >= 20) return;
+                void* frames[16]{};
+                const auto count = RtlCaptureStackBackTrace(1, 16, frames, nullptr);
+                std::string stack;
+                for (USHORT i = 0; i < count; ++i) stack += (i ? " <- " : "") + ModuleOf(frames[i]);
+                logger::warn("Free camera entered by something other than Tailor (Tailor {}): {}",
+                    TailorUI::GetSingleton().IsOpen() ? "open" : "closed", stack);
+            }
+            static inline REL::Relocation<decltype(thunk)> func;
+        };
         constexpr float kPi = 3.14159265358979323846f;
         bool IsFinite(const RE::NiPoint3& a_point)
         {
@@ -54,13 +115,30 @@ namespace Tailor::Preview
             }
             return false;
         }
+        // The game runs the Cursor Menu's update on worker threads, and a frame update made there was drawn half
+        // done about one frame in a hundred: the backdrop missing behind the NPC, the flicker on a turn. So the
+        // Cursor Menu only asks for the tick and the main-update hook runs it on the main thread; where that hook
+        // never runs, the Cursor Menu ticks as it always did.
+        std::atomic<std::uint64_t> requestedGeneration{0};
+        std::atomic<bool> tickRequested{false}, mainUpdateRuns{false};
+
         struct CursorMenuAdvanceMovieHook
         {
             static void thunk(RE::CursorMenu* menu, float interval, std::uint32_t time)
             {
                 func(menu, interval, time);
+                // Every frame Tailor is open, with or without a preview session: a lost foreground or a pausing menu
+                // over the page closes it. The Cursor Menu stays open while the page holds UI mode.
+                TailorUI::GetSingleton().PollFocus();
                 auto& session = TailorPreviewSession::GetSingleton();
-                if (session.IsActive()) session.Tick(session.Generation());
+                if (session.IsActive()) {
+                    if (mainUpdateRuns.load()) {
+                        requestedGeneration.store(session.Generation());
+                        tickRequested.store(true);
+                    } else {
+                        session.Tick(session.Generation());
+                    }
+                }
             }
             static inline REL::Relocation<decltype(thunk)> func;
         };
@@ -85,7 +163,19 @@ namespace Tailor::Preview
             REL::Relocation<std::uintptr_t> table{RE::VTABLE_CursorMenu[0]};
             CursorMenuAdvanceMovieHook::func = table.write_vfunc(0x5, CursorMenuAdvanceMovieHook::thunk);
             logger::info("Tailor live actor preview frame hook installed");
+            // Begin (01) runs whenever the free camera becomes the current state.
+            REL::Relocation<std::uintptr_t> freeCamera{RE::VTABLE_FreeCameraState[0]};
+            FreeCameraBeginHook::func = freeCamera.write_vfunc(0x1, FreeCameraBeginHook::thunk);
+            // The frame update itself runs from the main-update hook, with or without SmoothCam.
+            if (!InstallSmoothCamCameraHook()) logger::warn("Tailor live actor preview: no main-update hook; the frame update stays on the Cursor Menu's thread");
         });
+    }
+    void TailorPreviewSession::OnMainUpdate()
+    {
+        mainUpdateRuns.store(true);
+        if (!tickRequested.exchange(false)) return;
+        auto& session = GetSingleton();
+        if (session.IsActive()) session.Tick(requestedGeneration.load());
     }
     void TailorPreviewSession::RegisterEvents()
     {
@@ -121,8 +211,8 @@ namespace Tailor::Preview
             return false;
         }
         if (!_policy.Begin()) return false;
-        // The preview shows its target's real look: weapons a Sleep or Swimming look hid come back,
-        // and the player's preview hides the player's own itself.
+        // The preview hides its target's weapons itself (PreviewScene), so the situation hiding
+        // lets go of them: its shields come back, since an outfit can include one.
         SituationWeapons::GetSingleton().Show(actor->GetFormID());
         _closeQueued = false;
         _target = a_target;
@@ -250,6 +340,11 @@ namespace Tailor::Preview
         const auto close = [&](EndReason reason) {
             QueueClose(generation, reason);
         };
+        // A preview that can't start, or loses its camera, ends alone: Tailor stays open and the stage says why.
+        // Closing Tailor with it was the "opens and closes after a few seconds" of every camera conflict.
+        const auto stop = [&](EndReason reason, const char* message) {
+            QueueStop(generation, reason, message);
+        };
         if (!actor || actor->IsDead() || actor->IsDisabled()) {
             close(EndReason::TargetLost);
             return;
@@ -295,30 +390,41 @@ namespace Tailor::Preview
                 if (!_cameraWaitStarted) _cameraWaitStarted = now;
                 if (now - _cameraWaitStarted > 2000) {
                     logger::warn("Tailor preview camera declined: SmoothCam camera dispatcher timed out");
-                    close(EndReason::SetupFailed);
+                    stop(EndReason::SetupFailed, kSmoothCamMessage);
                 }
                 return;
             }
             if (control == SmoothCamCompat::CameraControlResult::Denied) {
                 logger::warn("Tailor preview camera declined: SmoothCam did not grant control");
-                close(EndReason::SetupFailed);
+                stop(EndReason::SetupFailed, kSmoothCamMessage);
                 return;
             }
             if (smoothCam.OwnsCameraControl()) _policy.Acquire(Ownership::ExternalCamera);
             // Forcing third person, or a target switch, can leave the engine between views for a
-            // few frames: wait within the camera budget for ordinary first or third person.
+            // few frames. A camera another mod holds can stay out longer: the preview waits for
+            // ordinary first or third person as long as Tailor is open, and says so after 2 s.
             if (auto* camera = RE::PlayerCamera::GetSingleton(); camera && camera->currentState &&
                 !camera->IsInFirstPerson() && !camera->IsInThirdPerson()) {
                 if (!_cameraWaitStarted) _cameraWaitStarted = now;
-                if (now - _cameraWaitStarted > 2000) {
-                    logger::warn("Tailor preview camera declined: camera state {} is not ordinary first/third person",
-                        static_cast<std::uint32_t>(camera->currentState->id));
-                    close(EndReason::SetupFailed);
+                if (now - _cameraWaitStarted > 2000 && _statusMessage != kCameraWaitMessage) {
+                    logger::warn("Tailor preview waiting: camera state {} is not ordinary first/third person; Tailor stays open",
+                        DescribeCameraState(camera));
+                    SetStatus(false, kCameraWaitMessage);
+                    _statusDirty = false;
+                    lock.unlock();
+                    ui.SendPreviewState();
                 }
                 return;
             }
-            if (!AcquireCamera(actor) || !_scene.Begin(actor)) {
-                close(EndReason::SetupFailed);
+            if (_cameraWaitStarted && _statusMessage == kCameraWaitMessage) {
+                logger::info("Tailor preview: the camera is back in ordinary first/third person");
+            }
+            if (!AcquireCamera(actor)) {
+                stop(EndReason::SetupFailed, kSetupMessage);
+                return;
+            }
+            if (!_scene.Begin(actor)) {
+                stop(EndReason::SetupFailed, _scene.BackdropMissing() ? kBackdropMessage : kSetupMessage);
                 return;
             }
         }
@@ -327,7 +433,8 @@ namespace Tailor::Preview
             (!_framingValid && !CalculateFraming(actor)) || !ApplyCamera() ||
             !_scene.Tick(actor, _stagedTranslation, _cameraApproach, _framingCenter,
                 _framingDistance, kStageFOV, now, changed || rebuilt)) {
-            close(EndReason::CameraChanged);
+            logger::warn("Tailor preview lost its camera: {}", DescribeCameraState(camera));
+            stop(EndReason::CameraChanged, kCameraLostMessage);
             return;
         }
         SetStatus(true, "");
@@ -358,6 +465,40 @@ namespace Tailor::Preview
                 generation, static_cast<unsigned>(reason));
             ui.CloseForLifecycle(reason);
         });
+    }
+
+    void TailorPreviewSession::QueueStop(std::uint64_t generation, EndReason reason, std::string message)
+    {
+        if (_closeQueued) return;
+        _closeQueued = true;
+        const auto openGeneration = TailorUI::GetSingleton().OpenGeneration();
+        SKSE::GetTaskInterface()->AddTask([this, generation, openGeneration, reason, message = std::move(message)] {
+            auto& ui = TailorUI::GetSingleton();
+            {
+                std::scoped_lock lock(_mutex);
+                if (!_policy.IsActive() || !_policy.Accepts(generation)) return;
+                if (ui.OpenGeneration() != openGeneration) {
+                    _closeQueued = false;
+                    return;
+                }
+            }
+            logger::info("Tailor preview stopped; Tailor stays open: generation={}, reason={}",
+                generation, static_cast<unsigned>(reason));
+            // Every owned change is put back as on a close, first person and drawn weapons included.
+            End(reason);
+            ShowUnavailable(message);
+        });
+    }
+
+    void TailorPreviewSession::ShowUnavailable(std::string message)
+    {
+        {
+            std::scoped_lock lock(_mutex);
+            if (_policy.IsActive()) return;
+            SetStatus(false, std::move(message));
+            _statusDirty = false;
+        }
+        TailorUI::GetSingleton().SendPreviewState();
     }
 
     void TailorPreviewSession::SetOrbit(float yaw, std::uint64_t sequence)
@@ -425,7 +566,9 @@ namespace Tailor::Preview
         _savedFOV = camera->GetRuntimeData2().worldFOV;
         _initialCameraPosition = worldCamera->world.translate;
 
+        tailorStartsFreeCamera.store(true);
         ToggleFreeCameraKeepingControls(*camera, RE::ControlMap::GetSingleton());
+        tailorStartsFreeCamera.store(false);
         if (camera->currentState.get() != freeState) {
             logger::warn("Tailor preview camera declined: free-camera transition failed");
             freeState->translation = _savedFreeTranslation;
@@ -518,6 +661,9 @@ namespace Tailor::Preview
             if (_savedCameraState && camera->currentState.get() != _savedCameraState.get()) {
                 camera->SetState(_savedCameraState.get());
             }
+        }
+        if (camera && cameraOwned && camera->IsInFreeCameraMode()) {
+            logger::warn("Tailor preview: the camera is still free after the release: {}", DescribeCameraState(camera));
         }
 
         if (camera && _cameraApplied) {

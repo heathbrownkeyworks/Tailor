@@ -27,12 +27,12 @@ void Settings::Load()
     _modifierKey = static_cast<uint32_t>(
         GetPrivateProfileIntA("Hotkey", "ModifierKey", 0x2A, file.c_str()));
     _activateKey = static_cast<uint32_t>(
-        GetPrivateProfileIntA("Hotkey", "ActivateKey", 0x2C, file.c_str()));
+        GetPrivateProfileIntA("Hotkey", "ActivateKey", 0x2D, file.c_str()));
 
     // ModifierKey=0 means no modifier required
     if (_activateKey == 0) {
-        _activateKey = 0x2C;  // Fallback to Z if invalid
-        logger::warn("Settings: ActivateKey was 0, defaulting to Z (0x2C)");
+        _activateKey = 0x2D;  // Fallback to X if invalid
+        logger::warn("Settings: ActivateKey was 0, defaulting to X (0x2D)");
     }
 
     _refreshMorphs = GetPrivateProfileIntA("Compatibility", "RefreshMorphs", 1, file.c_str()) != 0;
@@ -41,30 +41,46 @@ void Settings::Load()
     _controllerEnabled = GetPrivateProfileIntA("Controller", "Enabled", 1, file.c_str()) != 0;
     char control[64]{};
 
-    // Preserve the previous prompt preference if that optional INI is present.
-    // Tailor's own setting wins; Meridian is not loaded or required.
-    using namespace Tailor::ImGuiUI::input;
-    char previousGlyphs[64]{};
-    GetPrivateProfileStringA("Controller", "GlyphFamily", "Xbox", previousGlyphs, sizeof(previousGlyphs),
-        "Data/SKSE/Plugins/MeridianUI.ini");
-    GetPrivateProfileStringA("Controller", "GlyphFamily", previousGlyphs, control, sizeof(control), file.c_str());
-    _controllerGlyphs = EqualControlName(control, "PlayStation") ? "playstation" :
-        EqualControlName(control, "Generic") ? "generic" : "xbox";
-    for (std::size_t i = 0; i < ControllerActions.size(); ++i) {
-        const auto& action = ControllerActions[i];
-        GetPrivateProfileStringA("Controller", action.setting, action.defaultButton, control, sizeof(control), file.c_str());
-        _controllerBindings[i] = ControllerButton(control);
-        _controllerBindingNames[i] = ControllerButtonName(_controllerBindings[i]);
+    // The controls are read as written; MagelightHost turns them into Magelight's GamepadConfig::bindings (HostPolicy.h,
+    // which also says when a set is kept at the defaults). GlyphFamily is retired: the prompt glyphs follow Magelight
+    // UI's own setting.
+    static constexpr std::array<const char*, 7> kControllerActions{
+        "Accept", "Cancel", "Secondary", "Tertiary", "PreviousTab", "NextTab", "ToggleCursor"};
+    for (std::size_t i = 0; i < kControllerActions.size(); ++i) {
+        GetPrivateProfileStringA("Controller", kControllerActions[i], _controllerBindingNames[i].c_str(), control,
+            sizeof(control), file.c_str());
+        _controllerBindingNames[i] = control;
     }
-    if (!ValidControllerBindings(_controllerBindings)) {
-        logger::warn("Tailor controller bindings invalid or duplicated; using the complete default mapping");
-        _controllerBindings = DefaultControllerBindings;
-        for (std::size_t i = 0; i < ControllerActions.size(); ++i)
-            _controllerBindingNames[i] = ControllerActions[i].defaultButton;
-    }
+    if (GetPrivateProfileStringA("Controller", "GlyphFamily", "", control, sizeof(control), file.c_str()) > 0)
+        logger::info("Settings: [Controller] GlyphFamily is retired; the prompt glyphs follow Magelight UI's setting");
 
     logger::info("Settings: ModifierKey=0x{:02X}, ActivateKey=0x{:02X}, RefreshMorphs={}, GrantPower={}",
         _modifierKey, _activateKey, _refreshMorphs, _grantPower);
+}
+
+bool Settings::SetHotkey(uint32_t modifierScan, uint32_t activateScan)
+{
+    _modifierKey = modifierScan;
+    _activateKey = activateScan;
+
+    // The profile API resolves a bare name against the Windows directory, so it gets the path made absolute against
+    // the current directory, the base Load's relative reads use.
+    const auto path = std::filesystem::absolute("Data/SKSE/Plugins/Tailor.ini");
+
+    // Only an INI that is really missing gets the defaults first; the two writes then add their values to a whole file.
+    std::error_code error;
+    if (!std::filesystem::exists(path, error) && !error) {
+        CreateDefaultINI(path.string());
+    }
+
+    const auto file = path.string();
+    const bool first = WritePrivateProfileStringA("Hotkey", "ModifierKey", std::to_string(modifierScan).c_str(), file.c_str()) != FALSE;
+    const bool second = WritePrivateProfileStringA("Hotkey", "ActivateKey", std::to_string(activateScan).c_str(), file.c_str()) != FALSE;
+    const bool written = first && second;
+
+    logger::info("Settings: hotkey set to modifier 0x{:02X} + key 0x{:02X}; Tailor.ini {}", modifierScan, activateScan,
+        written ? "written" : "not written");
+    return written;
 }
 
 void Settings::CreateDefaultINI(const std::string& path) const
@@ -121,9 +137,9 @@ void Settings::CreateDefaultINI(const std::string& path) const
 ;   61 = F3    65 = F7    87 = F11
 ;   62 = F4    66 = F8    88 = F12
 
-; Default: Shift+Z
+; Default: Shift+X (Z is the Shout key)
 ModifierKey=42
-ActivateKey=44
+ActivateKey=45
 
 [Compatibility]
 ; RefreshMorphs: After applying an outfit, trigger a NiNode update for
@@ -143,17 +159,24 @@ RefreshMorphs=1
 GrantPower=1
 
 [Controller]
-; Native controller navigation. Keyboard and mouse remain available.
+; Tailor's page is hosted by Magelight UI. While Tailor is open the pad is the
+; page's, never the game's, so no engine menu opens over it.
+; Enabled=1: full pad navigation. The d-pad and left stick move between the
+; controls, A selects, B goes back, LB and RB page the tabs (and step the rack
+; in the Dressing Room), X and Y are the prompts shown at the bottom, the right
+; stick turns the NPC on the stage (and scrolls where there is no preview), RT
+; switches between the NPC and the player, and a right-stick click gives a
+; cursor the left stick moves. Prompt glyphs follow Magelight UI's own setting.
+; Enabled=0: the pad types as keys instead (A Enter, B Escape, the d-pad and
+; left stick the arrows, the right stick scrolls) and the prompts show key names.
 ; No controller button opens Tailor: use the Tailor power from Favorites.
 Enabled=1
-; Digital names: DpadUp/Down/Left/Right, Start, Back, LeftThumb, RightThumb,
+; Which button holds which action, by Magelight's control names: DpadUp,
+; DpadDown, DpadLeft, DpadRight, Start, Back, LeftThumb, RightThumb,
 ; LeftShoulder, RightShoulder, South (A), East (B), West (X), North (Y).
-; R3 toggles cursor mode.
-; Prompt family: Xbox, PlayStation, Generic. If omitted, uses an existing
-; MeridianUI.ini preference when available, otherwise Xbox. No Meridian dependency.
-;GlyphFamily=Xbox
-; Optional action remaps. Names are case insensitive, unique digital buttons.
-; D-pad is reserved for navigation. Invalid/duplicate bindings restore all defaults.
+; A button holds one action: moving it to another action means rebinding the
+; action that had it too, or Magelight keeps every default (Tailor.log says why).
+; GlyphFamily is retired: prompt glyphs follow Magelight UI's own setting.
 Accept=South
 Cancel=East
 Secondary=West

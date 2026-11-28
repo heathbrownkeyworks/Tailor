@@ -108,7 +108,7 @@ namespace TailorAPI
         }
     }
 
-    // Enable or disable Tailor's own configurable keyboard hotkey (Shift+Z by
+    // Enable or disable Tailor's own configurable keyboard hotkey (Shift+X by
     // default). Disable it before driving the UI with your own binding.
     //
     // Runtime only: this is not written to Tailor.ini and resets to enabled on

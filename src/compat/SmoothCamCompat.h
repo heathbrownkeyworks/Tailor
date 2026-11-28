@@ -32,9 +32,12 @@ private:
     void ProcessCameraRequestsLocked();
 
     enum class CameraState { Idle, Pending, Granted, Denied, Releasing };
+    static constexpr SKSE::PluginHandle kNoPlugin = static_cast<SKSE::PluginHandle>(-1);
     mutable std::mutex _cameraMutex;
     CameraState _cameraState{CameraState::Idle};
     bool _releaseWarningLogged{false};
+    // The plugin whose SmoothCam camera lease Tailor took over for this preview; it gets the lease back on release.
+    SKSE::PluginHandle _displacedOwner{kNoPlugin};
 
     std::atomic_bool _installed{false};
     std::atomic_bool _listenerRegistered{false};

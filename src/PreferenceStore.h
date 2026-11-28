@@ -20,6 +20,9 @@ public:
     // Sets the switch `name` and saves the file; false, the switch unchanged, for a name the screen
     // never sends or a file that could not be saved.
     bool Set(std::string_view name, bool on);
+    // Sets the interface scale (clamped to 70..170) and saves the file; false, the scale unchanged, when
+    // the file could not be saved.
+    bool SetScale(int percent);
 
 private:
     PreferenceStore() = default;

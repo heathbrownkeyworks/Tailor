@@ -5,12 +5,11 @@ Tailor is licensed as described in [LICENSING.md](LICENSING.md). The following t
 - [CommonLibSSE-NG](https://github.com/alandtse/CommonLibSSE-NG) is included as a Git submodule and is licensed under GPL-3.0-or-later with its Modding Exception and GPL-3.0 Linking Exception. Tailor statically links it. The exact revision and complete license texts are recorded by the submodule.
 - The optional compatibility headers under `src/compat/` retain the notices and terms supplied in those files or by their upstream projects.
 
-## Native interface
+## Interface
 
-- Dear ImGui 1.92.6, including its Win32/DX11 backends, is embedded in `Tailor.dll`. Copyright (c) 2014-2026 Omar Cornut. Its MIT license is included in `licenses/Dear-ImGui-MIT.txt`.
-- This software uses the FreeType font engine, version 2.14.1. The FreeType Project license is included in `licenses/FreeType-FTL.txt`.
-- The desktop screenshot tool uses `stb_image_write` under the MIT/public-domain dual license retained in the dependency header. It is not included in Tailor's runtime plugin.
-- The Poppins and Montserrat fonts in `assets/fonts/` are used under the SIL Open Font License, included in `licenses/Poppins-OFL.txt` and `licenses/Montserrat-OFL.txt`. They are installed under `SKSE/Plugins/Tailor/fonts`.
+- Tailor's interface is the page in `view/`, hosted in game by Magelight UI, which is a separate runtime requirement and is not included. The Magelight UI API header `src/ui/magelight/MagelightUI_API.h` is compiled into `Tailor.dll`. Copyright (c) 2026 Severause. Its MIT license is included in `licenses/MagelightUI-MIT.txt`.
+- The control glyphs in `view/js/icons.js` are from Lucide 1.7.0. Copyright (c) 2026 Lucide Icons and Contributors. Its ISC license is included in `licenses/Lucide-ISC.txt`.
+- The Sofia Sans Semi Condensed font in `view/fonts/` (weights 500, 600 and 700, WOFF files from fontsource 5.3.0) is used under the SIL Open Font License, included in `licenses/SofiaSansSemiCondensed-OFL.txt`. Copyright 2019 The Sofia Sans Project Authors. The six Cyrillic files have their character map changed to the standard, non-Bulgarian letterforms; the font declares no Reserved Font Name. It is installed under `Magelight/Tailor/fonts`.
 - zlib (static) decompresses plugin records for `src/outfit/NpcRecordReader.cpp`. Its license is the zlib License, retained in the dependency's `zlib.h`.
 
 ## Menu Studio-derived preview-backdrop material

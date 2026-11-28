@@ -154,6 +154,22 @@ void SituationHelmets::Forget(RE::FormID actorId)
     if (_taken.erase(actorId)) logger::info("Hide Helmets: forgot what it took off {:08X}, who is dead", actorId);
 }
 
+bool SituationHelmets::ForgetCopy(RE::FormID actorId, const Tailor::Wigs::HeadwearCopy& copy)
+{
+    std::scoped_lock lock(_mutex);
+    const auto it = _taken.find(actorId);
+    // An entry left empty stays, so the copy can join it again; it goes when the helmets would go back on.
+    return it != _taken.end() && std::erase(it->second.copies, copy) > 0;
+}
+
+void SituationHelmets::EnterCopy(RE::FormID actorId, const Tailor::Wigs::HeadwearCopy& copy)
+{
+    std::scoped_lock lock(_mutex);
+    const auto it = _taken.find(actorId);
+    if (it == _taken.end()) return;
+    if (std::ranges::find(it->second.copies, copy) == it->second.copies.end()) it->second.copies.push_back(copy);
+}
+
 std::string SituationHelmets::Save() const
 {
     std::scoped_lock lock(_mutex);

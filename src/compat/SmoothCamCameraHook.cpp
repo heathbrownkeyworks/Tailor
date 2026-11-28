@@ -1,5 +1,6 @@
 #include "compat/SmoothCamCameraHook.h"
 #include "compat/SmoothCamCompat.h"
+#include "preview/TailorPreviewSession.h"
 
 #include <mutex>
 
@@ -11,6 +12,7 @@ namespace
         {
             func();
             SmoothCamCompat::GetSingleton().ProcessCameraRequests();
+            Tailor::Preview::TailorPreviewSession::OnMainUpdate();
         }
         static inline REL::Relocation<decltype(thunk)> func;
     };
@@ -29,13 +31,13 @@ bool InstallSmoothCamCameraHook()
             0xC38 : REL::Relocate(0x748, 0xC26);
         const auto call = REL::RelocationID(35565, 36564).address() + offset;
         if (*reinterpret_cast<const std::uint8_t*>(call) != 0xE8) {
-            logger::warn("SmoothCamCompat: main-update call is unsupported; camera requests disabled");
+            logger::warn("Main-update call is unsupported: no main-thread preview update, and SmoothCam camera requests are disabled");
             return;
         }
         MainUpdateCameraRequests::func = SKSE::GetTrampoline().write_call<5>(
             call, MainUpdateCameraRequests::thunk);
         installed = true;
-        logger::info("SmoothCamCompat: main-update camera dispatcher installed");
+        logger::info("Main-update hook installed (the preview's frame update, SmoothCam camera requests)");
     });
     return installed;
 }

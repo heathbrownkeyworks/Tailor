@@ -27,6 +27,7 @@ namespace Tailor::Preview
     public:
         static TailorPreviewSession& GetSingleton();
         static void InstallHooks();
+        static void OnMainUpdate(); // from the main-update hook, on the game's main thread: runs the tick the Cursor Menu asked for
         void RegisterEvents();
         bool Begin(RE::ActorHandle a_target);
         void End(EndReason a_reason) noexcept;
@@ -34,6 +35,7 @@ namespace Tailor::Preview
         void SetOrbit(float a_yaw, std::uint64_t a_sequence);
         void Tick(std::uint64_t a_generation);
         void NotifyAppearanceChanged(RE::Actor* a_actor);
+        void ShowUnavailable(std::string a_message); // with no session: the stage shows why there is no preview
         [[nodiscard]] bool IsActive() const noexcept;
         [[nodiscard]] std::uint64_t Generation() const noexcept;
         [[nodiscard]] bool IsReady() const noexcept;
@@ -50,6 +52,7 @@ namespace Tailor::Preview
         void ReleaseTargetHold(RE::Actor* a_actor) noexcept;
         void SetStatus(bool a_ready, std::string a_message);
         void QueueClose(std::uint64_t generation, EndReason reason); // _mutex held
+        void QueueStop(std::uint64_t generation, EndReason reason, std::string message); // _mutex held; Tailor stays open
         bool AcquireCamera(RE::Actor* a_actor);
         void ReleaseCamera() noexcept;
         void RestoreAfterSession(EndReason a_reason) noexcept;

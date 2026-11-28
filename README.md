@@ -3,7 +3,47 @@
 Tailor is an SKSE plugin for managing outfits, wigs, hair colors and situation-based looks in Skyrim Special
 Edition and Anniversary Edition, for NPCs and for the player.
 
-Current source version: **3.0.1**
+Current source version: **4.0.9**
+
+## Changes in 4.0.9
+
+- Hair colors are re-applied a few seconds after a cell loads, a save loads or a wig changes. Each of those delayed
+  re-applies used to start its own background thread; with many NPCs that could mean thousands of threads in a couple
+  of seconds, which cost frames. They now all wait on one shared timer, at the same moments as before.
+
+## Changes in 4.0
+
+4.0.0 through 4.0.8, against 3.0.1.
+
+- The interface is now a page hosted by [Magelight UI](https://www.nexusmods.com/skyrimspecialedition/mods/193303)
+  1.6 or newer, in a painted, forge-lit Skyrim style. The actual NPC is still framed live in the middle while the game
+  runs. The Dear ImGui renderer of 3.0 is gone from the DLL.
+- Outfits is the dressing room: one click on a category, or Enter or A on the highlighted row, opens its rack with
+  the NPC already in the first outfit. Enter or A on the open row sets the outfit; Escape puts the NPC back. The
+  separate Dressing Room page is gone, and the strip has nine tabs.
+- Outfit pieces from your pack: Create and Edit list the armor you carry and aren't wearing. A piece taken into an
+  outfit keeps its enchantment, its name and its tempering. It leaves your pack when you take it, comes back on
+  Cancel, Back or close, and belongs to the outfit once the outfit is saved.
+- The Custom colors wheel previews on the NPC, or on you, as you move it. Nothing is kept until you choose the color.
+- Reset outfit, Reset to default and Default hair ask first. Leaving Create or Edit with unsaved changes asks too.
+- Interface scale from 70% to 170% (Ctrl + / Ctrl - / Ctrl 0, or the stepper on Settings), and a Performance mode
+  switch that stops the interface's animations.
+- The default hotkey is Shift+X (Z is Skyrim's Shout key; an existing `Tailor.ini` keeps the chord it names). The
+  chord can be changed on the Settings page.
+- The controller uses Magelight's navigation style: the pad is Tailor's while it is open. See [Controller](#controller).
+- Lists keep their scroll position and focus, mod lists show only mods with named armor or wigs, and the switch
+  between the NPC and the player moved to the end of the tab strip.
+- The preview backdrop ships in `Tailor.bsa`, so startup-cache mods can't hide it. When the preview can't start,
+  only the preview stops and the stage says why; Tailor stays open.
+- The preview no longer flickers on a turn, candles stay lit after Tailor closes, and an NPC's weapons are hidden
+  while they are previewed.
+- Followers stay dressed through load doors: Tailor checks a second after each dress that the pieces are on, and
+  dresses them again when they are not, three times at most.
+- A plugin that became ESL-flagged no longer stops `assignments.json` from saving for the session.
+- Tailor opens in first person beside Improved Camera, taking SmoothCam's camera over for the preview and handing
+  it back on close.
+- A vampire in their own form is dressed like anyone else; Vampire Lords and werewolves are left alone until they
+  turn back.
 
 ## Changes in 3.0.1
 
@@ -51,14 +91,16 @@ Current source version: **3.0.1**
 - Hide plugins you don't want in the outfit and wig lists.
 - Coordinates outfit changes with OBody NG so NPCs keep their bodies.
 - Borrows the camera through SmoothCam's API when SmoothCam is installed.
-- Open Tailor with a hotkey (Shift+Z by default) or with the Tailor Lesser Power.
+- Take outfit pieces from your own pack, with their enchantments, names and tempering.
+- Open Tailor with a hotkey (Shift+X by default) or with the Tailor Lesser Power.
 
 ## Runtime requirements
 
 - Skyrim Special Edition or Anniversary Edition
 - SKSE matching the installed Skyrim runtime
+- [Magelight UI](https://www.nexusmods.com/skyrimspecialedition/mods/193303) 1.6 or newer, which hosts the interface
 - Address Library for SKSE Plugins matching the installed Skyrim runtime
-- `Tailor.esp` enabled, for the Tailor Lesser Power
+- `Tailor.esp` enabled, for the Tailor Lesser Power, with `Tailor.bsa` beside it for the preview backdrop
 
 OBody NG and SmoothCam are optional. Tailor works without them.
 
@@ -66,7 +108,7 @@ The same DLL also builds for VR, where the live preview is turned off.
 
 ## Opening Tailor
 
-Press **Shift+Z**, or cast the **Tailor** Lesser Power. Tailor gives the power to the player on every load and adds
+Press **Shift+X**, or cast the **Tailor** Lesser Power. Tailor gives the power to the player on every load and adds
 it to Favorites, unless Disable Tailor Favorite is on in Tailor's Settings. On a controller, the power is the way
 in. The game keeps running while Tailor is open, so the preview NPC stays animated.
 
@@ -75,31 +117,33 @@ The hotkey is set in `Data/SKSE/Plugins/Tailor.ini`, as DirectX scan codes:
 ```ini
 [Hotkey]
 ModifierKey=42
-ActivateKey=44
+ActivateKey=45
 ```
 
-`ModifierKey=0` uses the activate key alone. Set `GrantPower=0` under `[Power]` if you only want the hotkey.
+The Settings page can change the chord too: pick Shift or Alt, then press the key. A key Skyrim already uses
+is refused with its name. `ModifierKey=0` in the file uses the activate key alone. Set `GrantPower=0` under `[Power]` if you only want the hotkey.
 
 ## Controller
+
+While Tailor is open the pad is Tailor's, in Magelight UI's navigation style, so no game menu opens over it.
 
 | Default Xbox control | Action |
 | --- | --- |
 | D-pad / left stick | Move between controls |
-| A | Select or edit |
+| A | Select; on a category row it opens the rack, on the open row it sets the outfit or wig |
 | B | Back, then close Tailor |
-| LB / RB | Change pages, or the previous and next outfit or wig while dressing |
-| X while dressing | Assign the outfit or wig shown |
-| Y | Rotate the preview; press again to face the front |
-| Right stick | Rotate the preview while rotating, otherwise scroll the list |
-| R3 | Switch between controller navigation and a cursor |
+| LB / RB | Change tabs, or the previous and next outfit or wig in a rack |
+| X and Y | The prompts shown at the bottom of the page |
+| RT | Switch between the NPC and the player |
+| Right stick | Turn the NPC while they are framed; scroll the list where they are not |
+| Right stick click | A cursor the left stick moves; a d-pad press returns to the buttons |
 
-The bottom of the screen shows the buttons for the current page. Names and searches are typed on a keyboard.
+The button hints follow the glyph family set in Magelight UI. Names and searches are typed on a keyboard.
 Controller settings live in `Tailor.ini`:
 
 ```ini
 [Controller]
 Enabled=1
-;GlyphFamily=Xbox
 Accept=South
 Cancel=East
 Secondary=West
@@ -109,18 +153,22 @@ NextTab=RightShoulder
 ToggleCursor=RightThumb
 ```
 
-`GlyphFamily` is `Xbox`, `PlayStation` or `Generic`. The action names take `South`, `East`, `West`, `North`,
-`LeftShoulder`, `RightShoulder`, `LeftThumb`, `RightThumb`, `Start` and `Back`. The D-pad is kept for navigation.
-A bad or repeated binding puts every action back to its default. Restart the game after changing the file.
+The actions take Magelight's control names: `South`, `East`, `West`, `North`, `LeftShoulder`, `RightShoulder`,
+`LeftThumb`, `RightThumb`, `Start`, `Back`, `DpadUp`, `DpadDown`, `DpadLeft` and `DpadRight`. A name Magelight
+doesn't know keeps that action's default; a button given to two actions puts every button back to the defaults, and
+`Tailor.log` says why. `Enabled=0` makes the pad act as keys instead. The old `GlyphFamily` key is ignored. Restart
+the game after changing the file.
 
 ## Settings
 
-The Settings page holds three switches, all off by default. They apply to every save and are kept in
-`Data/SKSE/Plugins/Tailor/settings.json`.
+The Settings page holds four switches, all off by default, the interface scale and the hotkey. They apply to
+every save and are kept in `Data/SKSE/Plugins/Tailor/settings.json` (the hotkey in `Tailor.ini`).
 
 - Disable Tailor Favorite: keep the Tailor power out of Favorites.
 - Hide Weapons: hide weapons, shields and quivers outside Adventuring and combat. Torches stay.
 - Hide Helmets: take helmets and hoods off outside Adventuring and combat, and put the same ones back on after.
+- Performance mode: stop the interface's animations. The look and the live preview stay the same.
+- Interface scale: 70% to 170%. Ctrl with + or - steps it by 5% on any page, and Ctrl 0 puts it back to 100%.
 
 ## Sharing outfits
 
@@ -194,15 +242,18 @@ This repository holds source, not a ready-to-install mod. A packaged mod also ne
 - `Tailor.esp`, built from `plugin/spriggit/` with Spriggit
 - `Scripts/Tailor.pex`, compiled from `papyrus/Source/Scripts/Tailor.psc`, with the source in
   `Source/Scripts/` and `Scripts/Source/`
-- the fonts from `assets/fonts/` in `SKSE/Plugins/Tailor/fonts/`
-- the preview mesh and textures from `assets/meshes/` and `assets/textures/`
+- the page: `view/` copied to `Magelight/Tailor/`
+- `Tailor.bsa`, holding the preview mesh and textures from `assets/meshes/` and `assets/textures/`, beside
+  `Tailor.esp`
+- the license files from `licenses/`
 
 ## Source layout
 
 - `src/` is the SKSE plugin.
 - `papyrus/` is the `Tailor` script for the mod API.
 - `plugin/spriggit/` is the Spriggit source for `Tailor.esp`.
-- `assets/` holds the fonts and the preview mesh and textures.
+- `view/` is the interface page Magelight UI hosts: HTML, CSS, JavaScript, strings, icons and fonts.
+- `assets/` holds the preview mesh and textures.
 - `docs/api/` is the mod API reference and its C++ header.
 - `tools/api-test/` is a test quest for the mod API.
 - `lib/commonlibsse-ng/` is the CommonLibSSE-NG submodule.

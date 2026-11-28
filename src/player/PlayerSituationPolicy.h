@@ -167,6 +167,14 @@ namespace Tailor::Player
         }
     };
 
+    // Beast form (Werewolf, Vampire Lord, a mod's transformation race) is a race that is neither playable nor has a
+    // FaceGen head. The vampire races (NordRaceVampire and the rest) are not playable either, but keep a FaceGen head:
+    // a vampire in their own form is dressed like anyone else.
+    constexpr bool IsBeastRace(bool playable, bool faceGenHead) noexcept
+    {
+        return !playable && !faceGenHead;
+    }
+
     // Tailor leaves a werewolf or Vampire Lord alone and dresses the player when they turn back.
     struct PlayerBeastForm
     {

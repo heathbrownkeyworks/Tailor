@@ -64,7 +64,7 @@ extern "C"
         }
     }
 
-    // Enables or disables Tailor's own configurable keyboard hotkey (Shift+Z by
+    // Enables or disables Tailor's own configurable keyboard hotkey (Shift+X by
     // default). Disable this before driving the UI with your own binding, so the
     // two do not both fire. Runtime only: not persisted, and it resets to enabled
     // on game restart, so set it again on load.

@@ -1,6 +1,7 @@
 #include "outfit/OutfitManager.h"
 #include "api/ModOverrides.h"
 #include "outfit/OutfitAssignments.h"
+#include "outfit/CraftedGear.h"
 #include "outfit/NpcRecordReader.h"
 #include "outfit/PreviewOutfitCleanup.h"
 #include "outfit/PreviewEquipmentDiagnostics.h"
@@ -14,12 +15,25 @@
 #include "wig/WigManager.h"
 #include "preview/TailorPreviewSession.h"
 #include "player/PlayerIds.h"
+#include "player/PlayerPack.h"
 #include "player/PlayerWardrobe.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <thread>
+
+namespace
+{
+    // Marks a dress automatic or not for as long as it runs.
+    struct AutomaticDress
+    {
+        bool& flag;
+        bool previous;
+        AutomaticDress(bool& a_flag, bool a_automatic) noexcept : flag(a_flag), previous(a_flag) { flag = a_automatic; }
+        ~AutomaticDress() { flag = previous; }
+    };
+}
 
 OutfitManager& OutfitManager::GetSingleton()
 {
@@ -259,6 +273,15 @@ bool OutfitManager::InitializeHiddenOutfitItems(
         }
     }
 
+    // The engine made plain copies: crafted pieces get their enchantment, name and tempering before they go on.
+    if (const auto crafted = _craftedByOutfit.find(outfitFormId); crafted != _craftedByOutfit.end()) {
+        for (const auto& [object, extraList] : instances) {
+            if (const auto piece = crafted->second.find(object->GetFormID()); piece != crafted->second.end()) {
+                Tailor::Outfits::ApplyCrafted(extraList, piece->second);
+            }
+        }
+    }
+
     for (const auto& [object, extraList] : instances) {
         // Immediate preview equips may dispatch events which mutate inventory.
         if (!actor->IsDisabled() && equipManager &&
@@ -347,9 +370,10 @@ void OutfitManager::QueueEquipmentAudit(RE::Actor* actor, RE::BGSOutfit* outfit)
     const auto outfitId = outfit->GetFormID();
     std::vector<RE::FormID> expected;
     for (auto* item : outfit->outfitItems) if (item && item->IsArmor()) expected.push_back(item->GetFormID());
-    std::thread([this, handle = actor->GetHandle(), actorId, outfitId, token, expected = std::move(expected)]() {
+    const bool automatic = _automaticDress;
+    std::thread([this, handle = actor->GetHandle(), actorId, outfitId, token, automatic, expected = std::move(expected)]() {
         std::this_thread::sleep_for(std::chrono::milliseconds(1000));
-        SKSE::GetTaskInterface()->AddTask([this, handle, actorId, outfitId, token, expected]() {
+        SKSE::GetTaskInterface()->AddTask([this, handle, actorId, outfitId, token, automatic, expected]() {
             std::lock_guard auditLock(_mutex);
             const auto it = _equipmentAudits.find(actorId);
             if (it == _equipmentAudits.end() || it->second != token) return;
@@ -374,7 +398,10 @@ void OutfitManager::QueueEquipmentAudit(RE::Actor* actor, RE::BGSOutfit* outfit)
                     status.compatibleModel, status.attached, status.graphVisible);
             }
             logger::info("Outfit equipment audit: {:08X}, {} requested armor records, {} incomplete after settling", actorId, expected.size(), incomplete);
-            if (incomplete) {
+            // The situation flow judges an automatic dress by this: unworn pieces mean it is forgotten and made
+            // again, a few times at most, and the warning waits for the dress that stays.
+            const bool retrying = SituationHandler::GetSingleton()->OnDressAudited(handle, actorId, incomplete == 0, automatic);
+            if (incomplete && !retrying) {
                 Tailor::Outfits::LogPreviewEquipment(target, "incomplete-outfit-after-settle", token);
                 TailorUI::GetSingleton().ShowEquipmentWarning(target,
                     "Some outfit pieces could not be equipped or displayed. Check for conflicting items.");
@@ -645,6 +672,7 @@ void OutfitManager::BeginCreateOutfit(RE::Actor* actor)
 
     if (InitOutfitPair(_editOutfit)) {
         _editOutfit.desiredItems.clear();
+        _editOutfit.crafted.clear();
     }
 
     logger::info("BeginCreateOutfit: ready for {} (saved original outfit: {})",
@@ -654,13 +682,19 @@ void OutfitManager::BeginCreateOutfit(RE::Actor* actor)
 
 void OutfitManager::EndCreateOutfit()
 {
-    std::lock_guard lock(_mutex);
-    if (!_createSessionActive) return;
-    _createSessionEnding = true;
-    // A fresh close/cancel can retry a failed restoration. Older queued work
-    // must not race it or a subsequent preview session.
-    ++_createSessionGeneration;
-    TryEndCreateOutfit(_createSessionGeneration, 0);
+    {
+        std::lock_guard lock(_mutex);
+        if (_createSessionActive) {
+            _createSessionEnding = true;
+            // A fresh close/cancel can retry a failed restoration. Older queued work
+            // must not race it or a subsequent preview session.
+            ++_createSessionGeneration;
+            TryEndCreateOutfit(_createSessionGeneration, 0);
+        }
+    }
+    // Pieces taken from the player's pack go back on every exit but a save, which commits them first. After the
+    // player's preview is put back, so none is worn as it returns.
+    TailorUI::NotePiecesReturned(Tailor::Player::PlayerPack::GetSingleton().PutBackAll());
 }
 
 void OutfitManager::TryEndCreateOutfit(std::uint64_t generation, int attempt)
@@ -715,6 +749,7 @@ void OutfitManager::TryEndCreateOutfit(std::uint64_t generation, int attempt)
     // Reuse the registered runtime forms. Discarding the pointers here leaked
     // two FF forms per Create/Edit session.
     _editOutfit.desiredItems.clear();
+    _editOutfit.crafted.clear();
     if (_editOutfit.primary) _editOutfit.primary->outfitItems.clear();
     if (_editOutfit.alternate) _editOutfit.alternate->outfitItems.clear();
     _preCreateOutfit = nullptr;
@@ -798,11 +833,22 @@ void OutfitManager::AddItemToCreateOutfit(RE::Actor* actor, const ArmorItem& ite
 
     Tailor::Outfits::LogPreviewEquipment(actor, "before-preview-add", _createSessionGeneration);
     _editOutfit.desiredItems.push_back(form);
+    if (item.crafted && !item.crafted->Empty()) _editOutfit.crafted[form->GetFormID()] = *item.crafted;
+    else _editOutfit.crafted.erase(form->GetFormID());
     if (!FlushAndApplyOutfit(actor, _editOutfit)) return;
 
     logger::info("AddItemToCreateOutfit: added '{}' — outfit now has {} items",
         item.name, _editOutfit.desiredItems.size());
     Tailor::Outfits::LogPreviewEquipment(actor, "after-preview-add", _createSessionGeneration);
+}
+
+void OutfitManager::RefreshPlayerCreatePreview()
+{
+    if (!_createSessionActive || _createSessionEnding) return;
+    auto actor = _createSessionActor.get();
+    if (!actor || !actor->IsPlayerRef()) return;
+    if (!FlushAndApplyOutfit(actor.get(), _editOutfit)) return;
+    logger::info("RefreshPlayerCreatePreview: dressed again from {} items after a take", _editOutfit.desiredItems.size());
 }
 
 void OutfitManager::LoadCreateOutfitItems(RE::Actor* actor, const std::vector<ArmorItem>& items)
@@ -813,11 +859,13 @@ void OutfitManager::LoadCreateOutfitItems(RE::Actor* actor, const std::vector<Ar
 
     Tailor::Outfits::LogPreviewEquipment(actor, "before-preview-load", _createSessionGeneration);
     _editOutfit.desiredItems.clear();
+    _editOutfit.crafted.clear();
 
     for (auto& item : items) {
         auto* form = item.Resolve();
         if (form) {
             _editOutfit.desiredItems.push_back(form);
+            if (item.crafted && !item.crafted->Empty()) _editOutfit.crafted[form->GetFormID()] = *item.crafted;
         } else {
             logger::warn("LoadCreateOutfitItems: failed to resolve '{}' from '{}'", item.name, item.plugin);
         }
@@ -852,6 +900,7 @@ void OutfitManager::RemoveItemFromCreateOutfit(RE::Actor* actor, const ArmorItem
         }
     }
     _editOutfit.desiredItems = std::move(keep);
+    _editOutfit.crafted.erase(form->GetFormID());
 
     if (!FlushAndApplyOutfit(actor, _editOutfit)) return;
 
@@ -879,6 +928,8 @@ bool OutfitManager::FlushAndApplyOutfit(RE::Actor* actor, OutfitPair& pair)
     for (auto* item : pair.desiredItems) {
         pair.alternate->outfitItems.push_back(item);
     }
+    if (pair.crafted.empty()) _craftedByOutfit.erase(pair.alternate->GetFormID());
+    else _craftedByOutfit[pair.alternate->GetFormID()] = pair.crafted;
 
     auto* incoming = pair.alternate;
 
@@ -911,6 +962,7 @@ bool OutfitManager::ApplyCustomOutfit(
     // The player is dressed through the inventory; `automatic` only gates OBody's NPC work.
     if (actor && actor->IsPlayerRef()) return ApplyPlayerOutfit(actor, outfit);
     if (!actor || actor->IsPlayerRef()) return false;
+    const AutomaticDress scope{_automaticDress, automatic};
 
     if (automatic &&
         !OBodyCompat::GetSingleton().PrepareActorForAutomaticOutfitChange(actor)) {
@@ -924,10 +976,12 @@ bool OutfitManager::ApplyCustomOutfit(
     if (!pair) return false;
 
     pair->desiredItems.clear();
+    pair->crafted.clear();
     for (auto& item : outfit.items) {
         auto* form = item.Resolve();
         if (form) {
             pair->desiredItems.push_back(form);
+            if (item.crafted && !item.crafted->Empty()) pair->crafted[form->GetFormID()] = *item.crafted;
         }
     }
 
@@ -980,6 +1034,9 @@ std::optional<OutfitSnapshot> OutfitManager::CaptureOutfitSnapshot(RE::Actor* ac
             (snapshot.sleepOutfit == pair.primary || snapshot.sleepOutfit == pair.alternate);
         if (snapshot.defaultWasActorPair && snapshot.defaultOutfit) {
             snapshot.items.assign(snapshot.defaultOutfit->outfitItems.begin(), snapshot.defaultOutfit->outfitItems.end());
+            if (const auto crafted = _craftedByOutfit.find(snapshot.defaultOutfit->GetFormID()); crafted != _craftedByOutfit.end()) {
+                snapshot.crafted = crafted->second;
+            }
         }
     }
     return snapshot;
@@ -995,6 +1052,7 @@ bool OutfitManager::RestoreOutfitSnapshot(RE::Actor* actor, const OutfitSnapshot
         auto* pair = GetOrCreateActorOutfit(actor->GetFormID());
         if (!pair) return false;
         pair->desiredItems = snapshot.items;
+        pair->crafted = snapshot.crafted;
         if (!FlushAndApplyOutfit(actor, *pair)) return false;
         restoredDefault = pair->primary;
     } else if (!SetActorDefaultOutfit(actor, snapshot.defaultOutfit, true)) {
@@ -1048,6 +1106,7 @@ bool OutfitManager::StartCycle(int categoryId, OutfitSituation situation)
     _preCycleDefaultWasActorPair = false;
     _preCycleSleepWasActorPair = false;
     _preCycleOutfitItems.clear();
+    _preCycleCrafted.clear();
 
     if (const auto pairIt = _actorOutfits.find(target->GetFormID());
         pairIt != _actorOutfits.end()) {
@@ -1059,6 +1118,9 @@ bool OutfitManager::StartCycle(int categoryId, OutfitSituation situation)
         if (_preCycleDefaultWasActorPair && _preCycleOutfit) {
             for (auto* item : _preCycleOutfit->outfitItems) {
                 _preCycleOutfitItems.push_back(item);
+            }
+            if (const auto crafted = _craftedByOutfit.find(_preCycleOutfit->GetFormID()); crafted != _craftedByOutfit.end()) {
+                _preCycleCrafted = crafted->second;
             }
         }
     }
@@ -1226,6 +1288,7 @@ bool OutfitManager::ConfirmCycle(OutfitSituation situation)
     _preCycleDefaultWasActorPair = false;
     _preCycleSleepWasActorPair = false;
     _preCycleOutfitItems.clear();
+    _preCycleCrafted.clear();
     _cycleState.reset();
 
     // After saving, evaluate the current situation and apply the correct outfit.
@@ -1250,6 +1313,7 @@ bool OutfitManager::RestoreCycleSnapshot(RE::Actor* actor)
         auto pairIt = _actorOutfits.find(actor->GetFormID());
         if (pairIt != _actorOutfits.end()) {
             pairIt->second.desiredItems = _preCycleOutfitItems;
+            pairIt->second.crafted = _preCycleCrafted;
             defaultRestored = FlushAndApplyOutfit(actor, pairIt->second);
             restoredDefault = defaultRestored ? pairIt->second.primary : nullptr;
         }
@@ -1311,6 +1375,7 @@ void OutfitManager::AbandonCycleStart(RE::Actor* target, bool player)
     _preCycleDefaultWasActorPair = false;
     _preCycleSleepWasActorPair = false;
     _preCycleOutfitItems.clear();
+    _preCycleCrafted.clear();
 }
 
 void OutfitManager::CancelCycle()
@@ -1337,6 +1402,7 @@ void OutfitManager::CancelCycle()
     _preCycleDefaultWasActorPair = false;
     _preCycleSleepWasActorPair = false;
     _preCycleOutfitItems.clear();
+    _preCycleCrafted.clear();
     _cycleState.reset();
 }
 
@@ -1410,6 +1476,7 @@ bool OutfitManager::ResetOutfit(RE::Actor* actor)
     _preCycleDefaultWasActorPair = false;
     _preCycleSleepWasActorPair = false;
     _preCycleOutfitItems.clear();
+    _preCycleCrafted.clear();
     _cycleState.reset();
 
     logger::info("Reset outfit for {} to captured original DOFT/SOFT state", actor->GetDisplayFullName());
@@ -1563,6 +1630,7 @@ bool OutfitManager::RestoreOriginalOutfit(RE::Actor* actor, bool automatic)
     // The player's Default Outfit is Own Gear.
     if (actor && actor->IsPlayerRef()) return RestorePlayerOwnGear(actor);
     if (!actor || actor->IsPlayerRef() || !actor->GetActorBase()) return false;
+    const AutomaticDress scope{_automaticDress, automatic};
     if (automatic && !OBodyCompat::GetSingleton().PrepareActorForAutomaticOutfitChange(actor)) return false;
     CapturePersistedOutfitStateIfNeeded(actor);
     auto& assignments = OutfitAssignments::GetSingleton();
@@ -1717,6 +1785,8 @@ void OutfitManager::PrepareForGameLoad()
     _equipmentAudits.clear();
     ++_createSessionGeneration;
     _createSessionEnding = false;
+    // Pieces taken from the pack stay held here: the co-save's Revert forgets them once the load really begins, and a
+    // load that fails before then leaves them for the next EndCreateOutfit to give back.
 
     // Restore transient sessions without scheduling visual work: the game is
     // about to revert the world, but no TESNPC may be left pointing at one of
@@ -1817,6 +1887,7 @@ void OutfitManager::PrepareForGameLoad()
     // save revert. Drop every raw pointer without dereferencing it; assignments
     // JSON will create fresh staging pairs after the new save is ready.
     _actorOutfits.clear();
+    _craftedByOutfit.clear();
     _editOutfit = {};
     _flushOutfit = nullptr;
     _preCreateOutfit = nullptr;
@@ -1826,6 +1897,7 @@ void OutfitManager::PrepareForGameLoad()
     _preCycleOutfit = nullptr;
     _preCycleSleepOutfit = nullptr;
     _preCycleOutfitItems.clear();
+    _preCycleCrafted.clear();
     _preCycleStateCaptured = false;
     _preCycleDefaultWasActorPair = false;
     _preCycleSleepWasActorPair = false;

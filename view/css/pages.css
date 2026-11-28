@@ -1,0 +1,99 @@
+/* The shell's zones on the 1600x900 stage, and each page's layout. */
+
+.strip { position: absolute; left: 0; right: 0; top: 30px; height: 96px; }
+.work { position: absolute; top: 158px; bottom: 126px; display: flex; flex-direction: column; min-height: 0;
+    padding: 8px 8px 12px; border: 1px solid var(--nd-line); border-radius: var(--nd-radius); background: var(--nd-panel-grad); box-shadow: var(--nd-shadow-panel); }
+/* The head bars: forged plates on the panel, the title led by a small molten diamond. */
+.work > .eyebrow-line:first-child, .work-head { min-height: 44px; margin: 0 0 6px; padding: 0 12px 0 14px; border: 1px solid var(--nd-line); border-radius: var(--nd-radius-sm); background: var(--nd-head-grad);
+    box-shadow: var(--nd-shadow-head); align-items: center; }
+.work-title::before, .work > .eyebrow-line:first-child .eyebrow::before, .rack-head .eyebrow::before { content: ''; display: inline-block; width: 9px; height: 9px; margin-right: 10px; transform: rotate(45deg) translateY(-1px);
+    background: linear-gradient(135deg, var(--nd-ember-hi), var(--nd-ember) 50%, var(--nd-slag)); box-shadow: 0 0 10px rgba(255, 138, 31, .9); }
+.work > .eyebrow-line:first-child { justify-content: space-between; }
+.work-left { left: 96px; width: 520px; }
+.work-right { right: 96px; width: 392px; }
+/* In the card layout the card is the right zone's panel (Forgefire draws no panel in a panel); an empty zone draws no panel. */
+.app[data-layout="card"] .work-right { padding: 0; border: 0; background: transparent; box-shadow: none; }
+.work:empty { border-color: rgba(0, 0, 0, 0); background: none; box-shadow: none; }
+.stage-clear { position: absolute; left: 640px; right: 496px; top: 126px; bottom: 126px; }
+/* The lamp: the NPC stands in a forge mouth, its light above the clear rectangle: a molten glow that
+   fades upward from the rectangle's top edge and a molten filament on that edge. Only the filament
+   touches the rectangle, on its top edge, so nothing lands on the preview. The panels, strip and
+   prompts stand above them. */
+.stage-clear { z-index: 0; }
+.stage-clear::after { content: ''; position: absolute; left: -12%; right: -12%; top: -150px; height: 150px; pointer-events: none;
+    background: radial-gradient(ellipse 58% 100% at 50% 100%, rgba(255, 138, 31, .34), rgba(226, 71, 43, .10) 55%, rgba(0, 0, 0, 0) 78%); }
+.stage-clear::before { content: ''; position: absolute; left: 10%; right: 10%; top: -2px; height: 3px; border-radius: 2px; pointer-events: none;
+    background: linear-gradient(90deg, rgba(255, 138, 31, 0), var(--nd-ember) 25%, #fff0c9 50%, var(--nd-ember) 75%, rgba(255, 138, 31, 0)); box-shadow: 0 0 18px 2px rgba(255, 138, 31, .7);
+    opacity: .8; animation: lamp-flicker 2600ms ease-in-out infinite; }
+@keyframes lamp-flicker { 0%, 100% { opacity: .8; } 42% { opacity: 1; } 58% { opacity: .62; } }
+.strip, .work, .prompts { z-index: 1; }
+.prompts { position: absolute; left: 96px; right: 96px; bottom: 46px; height: 48px; }
+.work .list { flex: 1; min-height: 0; }
+.work-left .field, .work-left .select { margin: 6px 14px 4px 22px; }
+.work-left .actions { margin: 14px 0 0 22px; }
+
+/* Layouts. card: list left, card right, the preview between (the main pages).
+   wide: one work panel on the left, the preview right. split: two panels
+   (Create and Edit), the preview between. */
+.app[data-layout="wide"] .work-left { width: 904px; }
+.app[data-layout="wide"] .work-right { display: none; }
+.app[data-layout="wide"] .stage-clear { left: 1040px; right: 96px; }
+.app[data-layout="split"] .work-left { width: 620px; }
+.app[data-layout="split"] .work-right { width: 500px; }
+.app[data-layout="split"] .stage-clear { left: 740px; right: 620px; }
+
+/* A page's header: Back, the title, a right-hand control, help. */
+.work-head { display: flex; align-items: center; gap: 12px; }
+.work-title { margin: 0; font: 700 20px/1 var(--nd-font); letter-spacing: .01em; color: var(--nd-text); text-shadow: 0 1px 0 rgba(0, 0, 0, .6); white-space: nowrap; }
+.work-sub { font: 500 14px/1 var(--nd-font); color: var(--nd-text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.work-head .head-right { margin-left: auto; display: flex; align-items: center; gap: 14px; }
+.work-head .help { flex: none; }
+.work-head .work-title + .help, .work-head .work-sub + .help { margin-left: auto; }
+.work-head .btn.back { height: 28px; padding: 0 10px 0 6px; gap: 6px; font-size: 15px; }   /* a small iron button on the head bar, its lip included */
+.work-head .btn.back .i { font-size: 15px; }
+.work-head .btn.back:not(:disabled) .i { color: var(--nd-ember-hi); }
+
+/* ── One opening moment ─────────────────────────────────────────────── */
+/* The entrances (embers settle: a long-tail ease-out, 480 ms, 45 ms apart), once per open:
+   app.js keeps html.is-open for the length of the sequence and no longer, so a later render starts nothing. */
+@keyframes nd-rise { from { opacity: 0; transform: translateY(12px); } to { opacity: 1; transform: none; } }
+@keyframes nd-slide { from { opacity: 0; transform: translateX(16px); } to { opacity: 1; transform: none; } }
+@keyframes nd-fade { from { opacity: 0; } to { opacity: 1; } }
+html.is-open .scrim { animation: nd-fade var(--nd-dur-slow) var(--nd-ease) both; }
+html.is-open .page { animation: nd-rise var(--nd-dur-slow) var(--nd-ease) both; animation-delay: calc(var(--i, 0) * 45ms); }
+html.is-open .work-left { animation: nd-rise var(--nd-dur-slow) var(--nd-ease) both; animation-delay: 120ms; }
+html.is-open .work-left .row { animation: nd-rise var(--nd-dur-slow) var(--nd-ease) both; animation-delay: calc(220ms + min(var(--i, 0) * 45ms, 450ms)); }
+html.is-open .work-right { animation: nd-rise var(--nd-dur-slow) var(--nd-ease) both; animation-delay: 260ms; }
+html.is-open .prompts { animation: nd-fade var(--nd-dur-slow) var(--nd-ease) both; animation-delay: 420ms; }
+/* The strip's molten bar is one element that slides between tabs. */
+.strip-bar { position: absolute; bottom: 9px; height: 4px; width: 64px; border-radius: 2px; box-shadow: 0 0 14px 1px rgba(255, 138, 31, .9);
+    background: linear-gradient(90deg, var(--nd-slag), var(--nd-ember) 30%, var(--nd-ember-hi) 50%, var(--nd-ember) 70%, var(--nd-slag)); transition: left var(--nd-dur) var(--nd-ease), width var(--nd-dur) var(--nd-ease), opacity var(--nd-dur) var(--nd-ease); pointer-events: none; }
+.strip-bar.is-off { opacity: 0; }
+
+/* The scrim stays clear over the preview, wherever the layout puts it. */
+.app[data-layout="wide"] .scrim { background: radial-gradient(ellipse 16% 56% at 79.5% 56%, transparent 30%, rgba(14, 8, 4, .5) 65%, rgba(14, 8, 4, .82) 100%); }
+.app[data-layout="split"] .scrim { background: radial-gradient(ellipse 11% 56% at 53.75% 56%, transparent 30%, rgba(14, 8, 4, .5) 65%, rgba(14, 8, 4, .82) 100%); }
+
+/* ── Sparks: sixteen embers rising in the two 96 px side gutters (eight each), never in the middle, where the game
+   shows the NPC. A spark drifts 18 px sideways, so the lefts run 12 to 61 and the rights 30 to 72 from the edge:
+   each, with its 10 px glow, stays in its gutter for the whole rise. Transform and opacity only; html.shots freezes them at opacity 0. ── */
+.ambient { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
+.ambient i { position: absolute; bottom: -10px; width: 3px; height: 3px; border-radius: 50%; background: var(--nd-ember-hi); opacity: 0;
+    box-shadow: 0 0 8px 2px rgba(255, 138, 31, .8); animation: nd-spark 6s linear infinite; }
+@keyframes nd-spark { 0% { transform: translate(0, 0) scale(1); opacity: 0; } 8% { opacity: .9; } 60% { opacity: .5; } 100% { transform: translate(18px, -620px) scale(.3); opacity: 0; } }
+.ambient i:nth-child(1) { left: 12px; animation-duration: 5.0s; animation-delay: -0.83s; }
+.ambient i:nth-child(2) { right: 30px; animation-duration: 5.27s; animation-delay: -1.66s; }
+.ambient i:nth-child(3) { left: 19px; animation-duration: 5.53s; animation-delay: -2.49s; }
+.ambient i:nth-child(4) { right: 36px; animation-duration: 5.8s; animation-delay: -3.32s; }
+.ambient i:nth-child(5) { left: 26px; animation-duration: 6.07s; animation-delay: -4.15s; }
+.ambient i:nth-child(6) { right: 42px; animation-duration: 6.33s; animation-delay: -4.98s; }
+.ambient i:nth-child(7) { left: 33px; animation-duration: 6.6s; animation-delay: -5.81s; }
+.ambient i:nth-child(8) { right: 48px; animation-duration: 6.87s; animation-delay: -6.64s; }
+.ambient i:nth-child(9) { left: 40px; animation-duration: 7.13s; animation-delay: -7.47s; }
+.ambient i:nth-child(10) { right: 54px; animation-duration: 7.4s; animation-delay: -8.3s; }
+.ambient i:nth-child(11) { left: 47px; animation-duration: 7.67s; animation-delay: -9.13s; }
+.ambient i:nth-child(12) { right: 60px; animation-duration: 7.93s; animation-delay: -9.96s; }
+.ambient i:nth-child(13) { left: 54px; animation-duration: 8.2s; animation-delay: -10.79s; }
+.ambient i:nth-child(14) { right: 66px; animation-duration: 8.47s; animation-delay: -11.62s; }
+.ambient i:nth-child(15) { left: 61px; animation-duration: 8.73s; animation-delay: -12.45s; }
+.ambient i:nth-child(16) { right: 72px; animation-duration: 9.0s; animation-delay: -13.28s; }

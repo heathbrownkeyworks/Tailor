@@ -38,6 +38,9 @@ public:
     // returns the NPCs it belonged to.
     std::vector<RE::FormID> ForgetOutfit(int outfitId);
     void ForceApplyForSituation(RE::Actor* actor);
+    // The equipment audit's verdict on a dress, a second after it (Tailor::Situations::JudgeDressAudit). Returns
+    // whether the dress is being made again, so the audit holds its warning.
+    bool OnDressAudited(RE::ActorHandle handle, RE::FormID actorId, bool complete, bool automatic);
     void ResetForGameLoad();
     void StartSleepMonitoring();
     int ResolveOutfitForSituation(RE::FormID actorId, OutfitSituation situation);
@@ -114,6 +117,12 @@ private:
     std::optional<bool> OverrideLook(RE::FormID actorId, int wornOutfitId) const;
     static void ScheduleDelayedEval(std::chrono::milliseconds delay);
     static void ScheduleDelayedActorEval(RE::ActorHandle handle, std::chrono::milliseconds delay);
+    // A failed dress is made again after `delay`, unless Tailor is open by then: the poll, which waits for it to
+    // close, dresses them instead.
+    static void ScheduleDressRetry(RE::ActorHandle handle, std::chrono::milliseconds delay);
+    // Forget what an NPC was last dressed for, so their next evaluation dresses them again: the forced
+    // re-evaluation's clearing, and a dress whose pieces the audit found unworn.
+    void ForgetDress(RE::FormID actorId);
     static void ScheduleAutomaticRetry(
         RE::ActorHandle handle,
         RE::FormID actorId,
@@ -148,6 +157,8 @@ private:
     // their restores run it when the situation changed.
     std::unordered_map<RE::FormID, OutfitSituation> _wigSituations;
     std::unordered_map<RE::FormID, int> _appliedOutfitIds;
+    // How many times in a row each NPC's failed dress has been made again (Tailor::Situations::JudgeDressAudit).
+    std::unordered_map<RE::FormID, unsigned> _dressRetries;
     std::unordered_map<RE::FormID, int> _automaticRetryCounts;
     std::unordered_set<RE::FormID> _automaticRetryPending;
 

@@ -12,6 +12,7 @@
 #include "outfit/OutfitLibrary.h"
 #include "outfit/OutfitStore.h"
 #include "player/PlayerCoSave.h"
+#include "player/PlayerPack.h"
 #include "preview/TailorPreviewSession.h"
 #include "wig/CustomColorLibrary.h"
 #include "wig/WigManager.h"
@@ -21,10 +22,9 @@
 #include "events/PowerHandler.h"
 #include "events/SituationHandler.h"
 #include "ui/TailorUI.h"
-#include "ui/imgui/ImGuiHost.h"
-#include "ui/imgui/InputDispatchHook.h"
-#include "ui/imgui/PapyrusInputGuard.h"
+#include "ui/magelight/MagelightHost.h"
 #include "keyhandler/keyhandler.h"
+#include "keyhandler/HotkeyBinding.h"
 
 
 namespace
@@ -64,44 +64,7 @@ static void OnDataLoaded()
 
     // Register configurable hotkey via KeyHandler
     KeyHandler::RegisterSink();
-    auto* kh = KeyHandler::GetSingleton();
-
-    uint32_t modKey = settings.GetModifierKey();
-    uint32_t actKey = settings.GetActivateKey();
-
-    // Poll modifier key state instead of tracking press/release events.
-    // Event-based tracking is unreliable: the console, other mods, or Windows
-    // can consume the modifier UP event, leaving the flag permanently stuck.
-    // GetAsyncKeyState checks the physical key state directly.
-    static bool useModifier = (modKey != 0);
-    static uint32_t modifierVK = 0;
-
-    if (useModifier) {
-        modifierVK = MapVirtualKeyA(modKey, MAPVK_VSC_TO_VK);
-        if (modifierVK == 0) {
-            logger::warn("Settings: Could not map modifier scan code 0x{:02X} to VK, modifier disabled", modKey);
-            useModifier = false;
-        } else {
-            logger::info("Settings: Modifier scan code 0x{:02X} mapped to VK 0x{:02X}", modKey, modifierVK);
-        }
-    }
-
-    Tailor::ImGuiUI::ConfigureToggleHotkey(actKey, []() {
-        // Another plugin (menu manager, hotkey framework) can turn this off at
-        // runtime via the exported SetTailorHotkeyEnabled and drive the UI with
-        // OpenTailor/CloseTailor instead.
-        if (!TailorAPI::IsHotkeyEnabled() || Tailor::ImGuiUI::ImGuiHost::GetSingleton().WantsTextInput()) {
-            return false;
-        }
-        if (!TailorUI::GetSingleton().IsOpen() && !Tailor::ImGuiUI::ImGuiHost::GetSingleton().CanOpen()) return false;
-        return !useModifier || (GetAsyncKeyState(modifierVK) & 0x8000) != 0;
-    });
-    (void)kh->Register(actKey, KeyEventType::KEY_DOWN, []() {
-        if (Tailor::ImGuiUI::IsToggleHotkeyActive()) {
-            logger::info("Tailor activation: keyboard toggle");
-            SKSE::GetTaskInterface()->AddTask([]() { TailorUI::GetSingleton().Toggle(); });
-        }
-    });
+    Tailor::Hotkey::Binding::GetSingleton().Bind(settings.GetModifierKey(), settings.GetActivateKey());
 
     logger::info("Tailor systems initialized");
 }
@@ -117,6 +80,7 @@ static void OnPostLoadGame()
         WigManager::GetSingleton().ReEquipAllAssignments();     // then wigs (order matters)
         OutfitManager::GetSingleton().ReconcilePlayerAfterLoad();  // then the player
         WigManager::GetSingleton().ReconcilePlayerWig();           // and the player's wig
+        Tailor::Player::PlayerPack::GetSingleton().GiveBackLoaded();  // pieces held when this game was saved
         SituationHandler::GetSingleton()->StartSleepMonitoring();
     });
 }
@@ -142,9 +106,6 @@ static void SKSEMessageHandler(SKSE::MessagingInterface::Message* message)
     case SKSE::MessagingInterface::kPostPostLoad:
         OBodyCompat::GetSingleton().RequestAPI();
         SmoothCamCompat::GetSingleton().RequestAPI();
-        // After every plugin has loaded, so this guard runs ahead of hooks they
-        // placed on the same call.
-        (void)Tailor::ImGuiUI::InstallInputDispatchHook();
         break;
     case SKSE::MessagingInterface::kDataLoaded:
         // A failure while Tailor loads is logged and never thrown into the game. OnDataLoaded's body is left as it is:
@@ -156,8 +117,6 @@ static void SKSEMessageHandler(SKSE::MessagingInterface::Message* message)
         } catch (...) {
             logger::critical("Tailor: loading stopped early on an unknown error, so Tailor is only partly loaded this session");
         }
-        // The VM and SKSE's natives exist now, and no script is running yet.
-        (void)Tailor::ImGuiUI::InstallPapyrusInputGuard();
         break;
     case SKSE::MessagingInterface::kPreLoadGame:
         OnPreLoadGame();

@@ -11,7 +11,7 @@ namespace Tailor::Situations
     // sheathed, the ammunition in the quiver, a held torch), and the shield. Other armor stays.
     template<class FormType> [[nodiscard]] constexpr bool HiddenInSleepOrSwim(FormType type, bool shield) noexcept
     {
-        return Tailor::Preview::HiddenInPlayerPreview(type) || (type == FormType::Armor && shield);
+        return Tailor::Preview::HiddenInPreview(type) || (type == FormType::Armor && shield);
     }
 
     // Nodes hidden by name: the scabbards and Immersive Equipment Displays' weapon, quiver and torch
@@ -19,7 +19,7 @@ namespace Tailor::Situations
     // armor and misc displays stay. Names match regardless of case, as the game's lookups do.
     [[nodiscard]] constexpr bool HiddenNodeInSleepOrSwim(std::string_view name) noexcept
     {
-        if (Tailor::Preview::HiddenNodeInPlayerPreview(name)) return true;
+        if (Tailor::Preview::HiddenNodeInPreview(name)) return true;
         constexpr std::string_view shield = "object shield [";
         if (name.size() < shield.size()) return false;
         for (std::size_t i = 0; i < shield.size(); ++i) {

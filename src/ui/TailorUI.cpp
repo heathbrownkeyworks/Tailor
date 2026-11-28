@@ -1,16 +1,24 @@
 #include "ui/TailorUI.h"
-#include "ui/imgui/ImGuiHost.h"
+#include "ui/magelight/HostPolicy.h"
+#include "ui/magelight/MagelightHost.h"
 #include "Settings.h"
+#include "HotkeyPolicy.h"
+#include "keyhandler/HotkeyBinding.h"
+#include "TailorAPI.h"
 
 #include "events/PowerHandler.h"
 #include "events/SituationHandler.h"
 #include "PreferenceStore.h"
+#include "outfit/ArmorItemJson.h"
 #include "outfit/Children.h"
+#include "outfit/CraftedGear.h"
 #include "outfit/OutfitAssignments.h"
 #include "outfit/OutfitLibrary.h"
 #include "outfit/OutfitStore.h"
 #include "outfit/OutfitTransfer.h"
 #include "persistence/JsonFile.h"
+#include "player/PackPolicy.h"
+#include "player/PlayerPack.h"
 #include "player/PlayerTarget.h"
 #include "player/PlayerWardrobe.h"
 #include "preview/TailorPreviewSession.h"
@@ -210,6 +218,54 @@ namespace
         return "Other";
     }
 
+    // One outfit piece as the page shows it. A crafted piece (one from the pack) carries its data verbatim, so the
+    // page can send it back as it came, with its own name, its tempering's word and its effects beside the record's.
+    nlohmann::json PieceJson(const ArmorItem& item)
+    {
+        std::string armorType = "Unknown";
+        auto* armor = item.Resolve();
+        if (armor) {
+            switch (armor->GetArmorType()) {
+            case RE::BGSBipedObjectForm::ArmorType::kLightArmor: armorType = "Light"; break;
+            case RE::BGSBipedObjectForm::ArmorType::kHeavyArmor: armorType = "Heavy"; break;
+            case RE::BGSBipedObjectForm::ArmorType::kClothing:   armorType = "Clothing"; break;
+            }
+        }
+        auto enchData = GetArmorEnchantData(armor);
+        nlohmann::json piece = {
+            {"formId", item.formId},
+            {"plugin", item.plugin},
+            {"name", item.name},
+            {"type", armorType},
+            {"slot", GetArmorSlotName(armor)},
+            {"armorRating", enchData["armorRating"]},
+            {"enchanted", enchData["enchanted"]},
+            {"enchantments", enchData["enchantments"]}
+        };
+        if (item.crafted && !item.crafted->Empty()) {
+            const auto& crafted = *item.crafted;
+            if (!crafted.name.empty()) piece["name"] = crafted.name;
+            if (!crafted.effects.empty()) piece["enchanted"] = true;
+            for (auto& line : Tailor::Outfits::EffectLines(crafted)) piece["enchantments"].push_back(std::move(line));
+            piece["quality"] = Tailor::Outfits::QualityWord(crafted.health);
+            piece["fromPack"] = true;
+            piece["crafted"] = Tailor::Outfits::CraftedToJson(crafted);
+        }
+        return piece;
+    }
+
+    // The game's language as a BCP 47 tag, read once: the page sorts its name lists and formats its counts with it.
+    std::string GameLanguageTag()
+    {
+        static const std::string tag = [] {
+            auto* ini = RE::INISettingCollection::GetSingleton();
+            auto* setting = ini ? ini->GetSetting("sLanguage:General") : nullptr;
+            const char* language = setting && setting->GetString() ? setting->GetString() : "";
+            return std::string(Tailor::Magelight::LanguageTag(language));
+        }();
+        return tag;
+    }
+
     void RestorePlayerRunMode()
     {
         auto* pc = RE::PlayerControls::GetSingleton();
@@ -265,7 +321,7 @@ void TailorUI::RegisterAction(std::string name, std::function<void(const char*)>
 
 void TailorUI::Publish(std::string topic, nlohmann::json data)
 {
-    Tailor::ImGuiUI::ImGuiHost::GetSingleton().Publish(std::move(topic), std::move(data));
+    Tailor::Magelight::MagelightHost::GetSingleton().Publish(std::move(topic), std::move(data));
 }
 
 void TailorUI::Dispatch(std::string name, std::string data, std::uint64_t openGeneration)
@@ -577,9 +633,13 @@ void TailorUI::Initialize()
             try {
                 auto json = nlohmann::json::parse(d);
                 ArmorItem item;
-                item.formId = json.value("formId", static_cast<RE::FormID>(0));
-                item.plugin = json.value("plugin", std::string{});
-                item.name = json.value("name", std::string{});
+                // A malformed crafted throws something other than a json error; it is a bad payload, nothing more.
+                try {
+                    item = ItemFromJson(json);
+                } catch (const std::exception& e) {
+                    logger::error("tailorEquipArmorItem: {}", e.what());
+                    return;
+                }
 
                 auto& mgr = OutfitManager::GetSingleton();
                 auto* target = mgr.GetTarget();
@@ -598,9 +658,13 @@ void TailorUI::Initialize()
             try {
                 auto json = nlohmann::json::parse(d);
                 ArmorItem item;
-                item.formId = json.value("formId", static_cast<RE::FormID>(0));
-                item.plugin = json.value("plugin", std::string{});
-                item.name = json.value("name", std::string{});
+                // A malformed crafted throws something other than a json error; it is a bad payload, nothing more.
+                try {
+                    item = ItemFromJson(json);
+                } catch (const std::exception& e) {
+                    logger::error("tailorUnequipArmorItem: {}", e.what());
+                    return;
+                }
 
                 auto& mgr = OutfitManager::GetSingleton();
                 auto* target = mgr.GetTarget();
@@ -640,11 +704,15 @@ void TailorUI::Initialize()
                 std::vector<ArmorItem> items;
                 if (json.contains("items") && json["items"].is_array()) {
                     for (auto& ij : json["items"]) {
-                        ArmorItem item;
-                        item.formId = ij.value("formId", static_cast<RE::FormID>(0));
-                        item.plugin = ij.value("plugin", std::string{});
-                        item.name = ij.value("name", std::string{});
-                        items.push_back(std::move(item));
+                        items.push_back(ItemFromJson(ij));
+                    }
+                }
+                // A crafted piece is stored only as one taken from the pack; anything else the page sends stays plain.
+                auto& pack = Tailor::Player::PlayerPack::GetSingleton();
+                for (auto& item : items) {
+                    if (item.crafted && !pack.MayStore(item, {})) {
+                        logger::warn("tailorSaveOutfit: {:06X} in '{}' was not taken from the pack; saved plain", item.formId, item.plugin);
+                        item.crafted.reset();
                     }
                 }
 
@@ -671,6 +739,9 @@ void TailorUI::Initialize()
                         TailorUI::GetSingleton().SendOutfits();
                         return;
                     }
+                    // The outfit is on disk: the pieces it holds from the pack are gone for good, the rest go back.
+                    // Before EndCreateOutfit, which gives back everything still held.
+                    pack.Commit(items);
 
                     auto& lib = OutfitLibrary::GetSingleton();
                     lib.SetOutfitCategories(outfitId, categoryIds);
@@ -771,11 +842,17 @@ void TailorUI::Initialize()
                 std::vector<ArmorItem> items;
                 if (json.contains("items") && json["items"].is_array()) {
                     for (auto& ij : json["items"]) {
-                        ArmorItem item;
-                        item.formId = ij.value("formId", static_cast<RE::FormID>(0));
-                        item.plugin = ij.value("plugin", std::string{});
-                        item.name = ij.value("name", std::string{});
-                        items.push_back(std::move(item));
+                        items.push_back(ItemFromJson(ij));
+                    }
+                }
+                // A crafted piece is stored only as one taken from the pack or one the outfit already holds with that
+                // data; anything else the page sends stays plain.
+                const auto existingItems = existing ? existing->items : std::vector<ArmorItem>{};
+                auto& pack = Tailor::Player::PlayerPack::GetSingleton();
+                for (auto& item : items) {
+                    if (item.crafted && !pack.MayStore(item, existingItems)) {
+                        logger::warn("tailorUpdateOutfit: {:06X} in '{}' was not taken from the pack; saved plain", item.formId, item.plugin);
+                        item.crafted.reset();
                     }
                 }
 
@@ -787,6 +864,9 @@ void TailorUI::Initialize()
                     }
                     if (!store.UpdateOutfit(outfitId, name, items, sex)) return;
                     const bool outfitsSaved = store.Save();
+                    // On disk, the pieces the outfit holds from the pack are gone for good, the rest go back. Before
+                    // EndCreateOutfit, which gives back everything still held, as it does after a save that failed.
+                    if (outfitsSaved) pack.Commit(items);
 
                     auto& lib = OutfitLibrary::GetSingleton();
                     lib.SetOutfitCategories(outfitId, categoryIds);
@@ -1504,10 +1584,11 @@ void TailorUI::Initialize()
                 auto g = static_cast<uint8_t>(json.value("g", 0));
                 auto b = static_cast<uint8_t>(json.value("b", 0));
 
+                // The wheel's live preview: shown on the target, the player too, and never saved.
                 auto& mgr = WigManager::GetSingleton();
                 auto* target = mgr.GetTarget();
                 if (target) {
-                    mgr.ApplyHairColor(target, r, g, b);
+                    mgr.PreviewHairColor(target, r, g, b);
                 }
             } catch (const nlohmann::json::exception& e) {
                 logger::error("wiggyApplyHairColor: JSON parse error: {}", e.what());
@@ -1563,7 +1644,10 @@ void TailorUI::Initialize()
     });
 
     RegisterAction("wiggyCloseHairColor", [](const char*) {
-        // Purely a navigation event; the native screen handles panel switching.
+        // The page left the hair editor: a color still on the wheel was only a preview.
+        QueueOpenAction([]() {
+            WigManager::GetSingleton().EndHairColorPreview();
+        });
     });
 
     // --- Custom color library listeners ---
@@ -1694,6 +1778,21 @@ void TailorUI::Initialize()
                     TailorUI::GetSingleton().ShowEquipmentWarning(target,
                         "Headgear could not be changed. Another equipment rule may be protecting it.");
                 }
+                // A rectangle under 5% wide or tall is the page saying it has no clear area (a narrow stage): the NPC is
+                // unframed, as a target switch does, until a wider one arrives; then the session begins again.
+                if (Tailor::Preview::HidesPreview(viewport.width, viewport.height)) {
+                    if (preview.IsActive()) {
+                        preview.End(Tailor::Preview::EndReason::TargetSwitched);
+                        ui._previewHidden = true;
+                        ui.SendPreviewState();
+                        logger::info("TailorUI: the page has no clear area; the preview is unframed until it has one");
+                    }
+                    return;
+                }
+                if (ui._previewHidden) {
+                    ui._previewHidden = false;
+                    if (target) preview.Begin(target->GetHandle());
+                }
                 preview.SetViewport(viewport);
             } catch (const nlohmann::json::exception& e) {
                 logger::error("tailorPreviewViewport: {}", e.what());
@@ -1724,23 +1823,157 @@ void TailorUI::Initialize()
         });
     });
 
-    // A Settings switch, saved for every save at once. Disable Tailor Favorite applies now; Hide
-    // Weapons and Hide Helmets at the first situation poll after Tailor closes.
+    // A Settings switch, saved for every save at once: {name, on}. Disable Tailor Favorite applies now; Hide
+    // Weapons and Hide Helmets at the first situation poll after Tailor closes. The interface scale arrives as
+    // {name: "uiScale", value} and is kept in the same file.
     RegisterAction("tailorSetSetting", [](const char* data) {
         std::string name;
         bool on = false;
+        std::optional<int> scale;
         try {
             const auto json = nlohmann::json::parse(data ? data : "");
             name = json.at("name").get<std::string>();
-            on = json.at("on").get<bool>();
+            if (json.contains("value")) {
+                if (name != "uiScale" || !json.at("value").is_number()) {
+                    logger::warn("tailorSetSetting: '{}' came with a value that isn't the interface scale; ignored", name);
+                    return;
+                }
+                scale = static_cast<int>(json.at("value").get<double>());
+            } else {
+                on = json.at("on").get<bool>();
+            }
         } catch (const nlohmann::json::exception& e) {
             logger::warn("tailorSetSetting: {}", e.what());
             return;
         }
-        QueueOpenAction([name = std::move(name), on]() {
+        QueueOpenAction([name = std::move(name), on, scale]() {
+            if (scale) {
+                if (PreferenceStore::GetSingleton().SetScale(*scale)) {
+                    TailorUI::GetSingleton().SendSettings();
+                    Tailor::Magelight::MagelightHost::GetSingleton().ApplyScrollStep();   // the wheel step follows the stage's zoom
+                }
+                return;
+            }
             if (!PreferenceStore::GetSingleton().Set(name, on)) return;
             if (name == "disableFavorite") PowerHandler::ApplyFavorite();
             TailorUI::GetSingleton().SendSettings();
+        });
+    });
+
+    // The page's request for a new opening chord: {modifier: "shift"|"alt", keyCode}. The policy decides (Skyrim's own
+    // gameplay controls on that key are asked here); the answer goes back as tailorSetHotkeyResult.
+    RegisterAction("tailorSetHotkey", [](const char* data) {
+        std::string modifier;
+        int keyCode = 0;
+        try {
+            const auto json = nlohmann::json::parse(data ? data : "");
+            modifier = json.at("modifier").get<std::string>();
+            keyCode = json.at("keyCode").get<int>();
+        } catch (const nlohmann::json::exception& e) {
+            logger::warn("tailorSetHotkey: {}", e.what());
+            return;
+        }
+        QueueOpenAction([modifier = std::move(modifier), keyCode]() {
+            const auto& settings = Settings::GetSingleton();
+            const auto scan = keyCode > 0 ? static_cast<std::uint32_t>(MapVirtualKeyA(keyCode, MAPVK_VK_TO_VSC)) : 0u;
+            std::string usedBy;
+            if (auto* controls = RE::ControlMap::GetSingleton(); controls && scan != 0) {
+                usedBy = std::string(controls->GetUserEventName(scan, RE::INPUT_DEVICE::kKeyboard, RE::UserEvents::INPUT_CONTEXT_ID::kGameplay));
+            }
+            const auto decision = Tailor::Hotkey::Decide(Tailor::Hotkey::Request{modifier, keyCode},
+                settings.GetModifierKey(), settings.GetActivateKey(), scan, usedBy);
+            nlohmann::json result;
+            switch (decision.verdict) {
+            case Tailor::Hotkey::Verdict::Apply: {
+                const bool saved = Settings::GetSingleton().SetHotkey(decision.modifierScan, decision.activateScan);
+                Tailor::Hotkey::Binding::GetSingleton().Bind(decision.modifierScan, decision.activateScan);
+                TailorUI::GetSingleton().SendSettings();
+                logger::info("tailorSetHotkey: {} + {} ({})", Tailor::Hotkey::ModifierName(decision.modifierScan),
+                    decision.key, saved ? "saved" : "not saved");
+                result = {{"ok", true}, {"saved", saved}};
+                break;
+            }
+            case Tailor::Hotkey::Verdict::Same:
+                result = {{"ok", true}, {"saved", true}};
+                break;
+            case Tailor::Hotkey::Verdict::UsedBy:
+                result = {{"ok", false}, {"reason", "usedBy"}, {"key", decision.key}, {"usedBy", decision.usedBy}};
+                break;
+            case Tailor::Hotkey::Verdict::NotAllowed:
+                result = {{"ok", false}, {"reason", "notAllowed"}, {"key", decision.key}};
+                break;
+            case Tailor::Hotkey::Verdict::ClosesGame:
+                result = {{"ok", false}, {"reason", "closesGame"}, {"key", decision.key}};
+                break;
+            }
+            TailorUI::GetSingleton().Publish("tailorSetHotkeyResult", result);
+        });
+    });
+
+    // The armor in the player's own inventory that may go into an outfit, whoever the target is.
+    RegisterAction("tailorRequestPackArmor", [](const char*) {
+        QueueOpenAction([]() {
+            TailorUI::GetSingleton().SendPackArmor();
+        });
+    });
+
+    // A piece leaves the pack at the click: {formId, plugin, name[, crafted]}, the row as the page holds it. It is held
+    // until the outfit is saved and goes back on any other exit. The list is sent again whatever happens.
+    RegisterAction("tailorTakePackItem", [](const char* arg) {
+        QueueOpenAction([d = std::string(arg)]() {
+            auto& ui = TailorUI::GetSingleton();
+            // The page has already put the piece in the outfit: every answer that takes nothing refuses it, so the
+            // page drops it again, whenever the record can be read.
+            ArmorItem item;
+            try {
+                item = ItemFromJson(nlohmann::json::parse(d));
+            } catch (const std::exception& e) {
+                logger::error("tailorTakePackItem: {}", e.what());
+                ArmorItem record;
+                try {
+                    const auto raw = nlohmann::json::parse(d);
+                    record.formId = raw.at("formId").get<RE::FormID>();
+                    record.plugin = raw.at("plugin").get<std::string>();
+                } catch (const std::exception&) {
+                    ui.SendPackArmor();
+                    return;
+                }
+                ui.SendPackArmor(&record);
+                return;
+            }
+            // A piece taken now could only go into an outfit that can't be saved.
+            if (!LibraryWritable()) {
+                ui.ShowLibraryProblem(kLibraryReadOnly);
+                ui.SendPackArmor(&item);
+                return;
+            }
+            if (Tailor::Player::PlayerPack::GetSingleton().Take(item) == Tailor::Player::PlayerPack::TakeResult::Taken) {
+                // The copy taken may be the one the player's try-on had on: dress the player again from the outfit.
+                OutfitManager::GetSingleton().RefreshPlayerCreatePreview();
+                ui.SendPackArmor();
+                return;
+            }
+            ui.Publish("toast", {{"message", "That piece is no longer in your pack."}, {"kind", "danger"}});
+            ui.SendPackArmor(&item);
+        });
+    });
+
+    // A piece taken from the pack and not wanted after all goes back at once: the same object as tailorTakePackItem.
+    RegisterAction("tailorReturnPackItem", [](const char* arg) {
+        QueueOpenAction([d = std::string(arg)]() {
+            auto& ui = TailorUI::GetSingleton();
+            ArmorItem item;
+            try {
+                item = ItemFromJson(nlohmann::json::parse(d));
+            } catch (const std::exception& e) {
+                logger::error("tailorReturnPackItem: {}", e.what());
+                ui.SendPackArmor();
+                return;
+            }
+            if (!Tailor::Player::PlayerPack::GetSingleton().PutBack(item)) {
+                logger::warn("tailorReturnPackItem: no copy of {:06X} in '{}' is held to give back", item.formId, item.plugin);
+            }
+            ui.SendPackArmor();
         });
     });
 
@@ -1749,8 +1982,8 @@ void TailorUI::Initialize()
     LoadWigBlacklist();
 
     _initialized = true;
-    Tailor::ImGuiUI::ImGuiHost::GetSingleton().Initialize();
-    logger::info("TailorUI: initialized native ImGui UI with {} actions", _actions.size());
+    Tailor::Magelight::MagelightHost::GetSingleton().Initialize();
+    logger::info("TailorUI: initialized with {} actions", _actions.size());
 }
 
 void TailorUI::Toggle()
@@ -1768,20 +2001,31 @@ void TailorUI::Toggle()
 void TailorUI::Open()
 {
     if (!_initialized || IsOpen()) return;
+    // Without Magelight UI 1.6 or newer, or without the page, the menu cannot open; the HUD says what is missing.
+    if (!Tailor::Magelight::MagelightHost::GetSingleton().HasHost()) {
+        RE::SendHUDMessage::ShowHUDMessage(Tailor::Magelight::kNeedsHost);
+        logger::warn("TailorUI: cannot open the menu without Magelight UI 1.6 or newer");
+        return;
+    }
     // Tailor never handles children: with one under the crosshair it doesn't open, rather than open on the player.
     if (Tailor::Children::CrosshairIsChild()) {
         RE::SendHUDMessage::ShowHUDMessage(Tailor::Children::kRefusalMessage);
         logger::info("TailorUI: not opening on a child");
         return;
     }
-    (void)Tailor::ImGuiUI::ImGuiHost::GetSingleton().RequestOpen();
+    (void)Tailor::Magelight::MagelightHost::GetSingleton().RequestOpen();
 }
 
-// Native menu creation has succeeded; the host dispatches this on the game thread.
-void TailorUI::OnNativeMenuShown()
+// The host has entered UI mode on Tailor's view; it calls this on the game thread.
+void TailorUI::OnHostShown()
 {
     if (IsOpen()) return;
-    if (!Tailor::ImGuiUI::ImGuiHost::GetSingleton().HasFocus()) return;
+    if (!Tailor::Magelight::MagelightHost::GetSingleton().HasFocus()) {
+        // A pausing menu under the entry, or the game window out of the foreground. Said here: the host then hides
+        // the page it showed for the request, and that flash is all a player sees.
+        logger::warn("TailorUI: not opening; {}", Tailor::Magelight::MagelightHost::GetSingleton().FocusProblem());
+        return;
+    }
     logger::info("TailorUI: opening menu");
 
     auto& outfitMgr = OutfitManager::GetSingleton();
@@ -1789,7 +2033,7 @@ void TailorUI::OnNativeMenuShown()
     if (Tailor::Children::CrosshairIsChild()) {
         RE::SendHUDMessage::ShowHUDMessage(Tailor::Children::kRefusalMessage);
         logger::info("TailorUI: closing; a child is under the crosshair");
-        Tailor::ImGuiUI::ImGuiHost::GetSingleton().RequestClose();
+        Tailor::Magelight::MagelightHost::GetSingleton().RequestClose();
         return;
     }
     outfitMgr.UpdateTargetFromCrosshair();
@@ -1799,18 +2043,12 @@ void TailorUI::OnNativeMenuShown()
     auto* target = outfitMgr.GetTarget();
     if (!WigManager::GetSingleton().SetTarget(target)) {
         logger::warn("TailorUI: previous headgear restoration must finish before changing target");
-        Tailor::ImGuiUI::ImGuiHost::GetSingleton().RequestClose();
+        Tailor::Magelight::MagelightHost::GetSingleton().RequestClose();
         return;
     }
 
-    SendTargetUpdate();
-    SendCategories();
-    SendWigTargetUpdate();
-    SendWigCategories();
-    SendSettings();
-    SendLibraryState();
-
     _isOpen = true;
+    _focusCloseQueued = false;
     if (auto* calendar = RE::Calendar::GetSingleton(); calendar && calendar->timeScale) {
         _originalTimeScale = calendar->GetTimescale();
         calendar->timeScale->value = 1.0f;
@@ -1818,14 +2056,24 @@ void TailorUI::OnNativeMenuShown()
     }
     // Exit a pre-existing TFC session before the preview captures its return
     // camera. Only run after focus succeeds, including opens without an NPC.
-    if (!Tailor::Preview::ExitFlyCameraForOpen(RE::PlayerCamera::GetSingleton())) {
-        logger::warn("TailorUI: could not exit the existing fly camera; closing");
-        CloseForLifecycle(Tailor::Preview::EndReason::SetupFailed);
-        return;
-    }
-    if (target) Tailor::Preview::TailorPreviewSession::GetSingleton().Begin(target->GetHandle());
+    // A fly camera that won't let go keeps the preview off, never Tailor itself.
+    const bool flyCameraExited = Tailor::Preview::ExitFlyCameraForOpen(RE::PlayerCamera::GetSingleton());
+    if (!flyCameraExited) logger::warn("TailorUI: could not exit the existing fly camera; Tailor opens without the live preview");
+    _previewHidden = false;
+    auto& preview = Tailor::Preview::TailorPreviewSession::GetSingleton();
+    if (target && flyCameraExited) preview.Begin(target->GetHandle());
+    else if (target) preview.ShowUnavailable("The live preview is off: the free camera (tfc) could not be turned off. Everything else works.");
+    // The generation goes out before the first topic the page renders from, with the preview begun: the page's first
+    // replies carry it (Magelight's page thread can answer a topic before the next line here runs), and its first
+    // viewport finds a session to frame. tailorShowPanel, the page's reset, comes last.
     const auto previewOpenGeneration = ++_previewOpenGeneration;
     Publish("tailorSetPreviewOpenGeneration", previewOpenGeneration);
+    SendTargetUpdate();
+    SendCategories();
+    SendWigTargetUpdate();
+    SendWigCategories();
+    SendSettings();
+    SendLibraryState();
     Publish("tailorShowPanel");
     SendPreviewState();
 }
@@ -1839,7 +2087,9 @@ void TailorUI::CloseForLifecycle(Tailor::Preview::EndReason reason)
 {
     const bool wasOpen = _isOpen.exchange(false);
     ++_previewOpenGeneration;
-    Tailor::ImGuiUI::ImGuiHost::GetSingleton().RequestClose();
+    _previewHidden = false;
+    _focusCloseQueued = false;
+    Tailor::Magelight::MagelightHost::GetSingleton().RequestClose();
     // Restore even on repeated or interrupted lifecycle cleanup.
     if (_originalTimeScale.has_value()) {
         const float originalTimeScale = *_originalTimeScale;
@@ -1873,7 +2123,22 @@ bool TailorUI::IsOpen() const
 
 bool TailorUI::HasFocus() const
 {
-    return _isOpen && Tailor::ImGuiUI::ImGuiHost::GetSingleton().HasFocus();
+    return _isOpen && Tailor::Magelight::MagelightHost::GetSingleton().HasFocus();
+}
+
+// Every frame while Tailor is open (the Cursor Menu's AdvanceMovie hook), with or without a preview session: a game
+// window that lost the foreground, or a pausing menu over the page, closes Tailor once, as the ImGui host's frame did.
+// The close is queued, as the preview's is, since the hook runs inside the menu's update.
+void TailorUI::PollFocus()
+{
+    if (!IsOpen() || HasFocus() || _focusCloseQueued.exchange(true)) return;
+    const auto generation = OpenGeneration();
+    SKSE::GetTaskInterface()->AddTask([generation]() {
+        auto& ui = TailorUI::GetSingleton();
+        if (!ui.IsOpen() || ui.OpenGeneration() != generation) return;
+        logger::info("TailorUI: the game window or the page lost focus; closing");
+        ui.CloseForLifecycle(Tailor::Preview::EndReason::FocusLost);
+    });
 }
 
 void TailorUI::CancelTargetWork(Tailor::Preview::EndReason reason)
@@ -1895,6 +2160,8 @@ void TailorUI::CancelTargetWork(Tailor::Preview::EndReason reason)
     // Cancel wig cycling/preview — EquipWig/RemoveCurrentWig reconcile the
     // actor's inventory on every switch, so no separate cleanup pass is needed.
     auto& wigMgr = WigManager::GetSingleton();
+    // A color the wheel was showing goes with the target; before a load the model is replaced anyway.
+    wigMgr.EndHairColorPreview(!worldReverting);
     if (wigMgr.IsPreviewing()) {
         wigMgr.EndPreview();
     }
@@ -1941,6 +2208,7 @@ void TailorUI::SwitchTarget()
     }
     auto& preview = Tailor::Preview::TailorPreviewSession::GetSingleton();
     preview.End(Tailor::Preview::EndReason::TargetSwitched);
+    _previewHidden = false;
     preview.Begin(target->GetHandle());
     // A new open generation drops actions aimed at the old target, and the screen
     // starts over: its opening page, a fresh viewport report and orbit.
@@ -2016,6 +2284,7 @@ void TailorUI::SendTargetUpdate()
     if (!target && Tailor::Player::InBeastForm(pc)) {
         data["notice"] = "Tailor can't dress you in this form.\nLook at an NPC, then reopen this menu.";
     }
+    data["language"] = GameLanguageTag();
 
     Publish("tailorSetTarget", data);
 }
@@ -2071,25 +2340,7 @@ void TailorUI::SendCycleState()
         if (outfit) {
             nlohmann::json outfitItems = nlohmann::json::array();
             for (auto& item : outfit->items) {
-                std::string armorType = "Unknown";
-                auto* armor = item.Resolve();
-                if (armor) {
-                    switch (armor->GetArmorType()) {
-                    case RE::BGSBipedObjectForm::ArmorType::kLightArmor: armorType = "Light"; break;
-                    case RE::BGSBipedObjectForm::ArmorType::kHeavyArmor: armorType = "Heavy"; break;
-                    case RE::BGSBipedObjectForm::ArmorType::kClothing:   armorType = "Clothing"; break;
-                    }
-                }
-                auto enchData = GetArmorEnchantData(armor);
-                outfitItems.push_back({
-                    {"formId", item.formId},
-                    {"plugin", item.plugin},
-                    {"name", item.name},
-                    {"type", armorType},
-                    {"armorRating", enchData["armorRating"]},
-                    {"enchanted", enchData["enchanted"]},
-                    {"enchantments", enchData["enchantments"]}
-                });
+                outfitItems.push_back(PieceJson(item));
             }
             items.push_back({
                 {"index", i},
@@ -2128,6 +2379,15 @@ void TailorUI::ShowLibraryProblem(std::string_view message)
     Publish("toast", {{"message", std::string(message)}, {"kind", "danger"}});
 }
 
+void TailorUI::NotePiecesReturned(int count)
+{
+    const auto message = Tailor::Player::ReturnedMessage(count);
+    if (message.empty()) return;
+    auto& ui = GetSingleton();
+    if (ui.IsOpen()) ui.Publish("toast", message);
+    else RE::SendHUDMessage::ShowHUDMessage(message.c_str());
+}
+
 void TailorUI::SendOutfits()
 {
 
@@ -2151,9 +2411,14 @@ void TailorUI::SendOutfits()
             }
         }
         bool hasEnchanted = false;
+        bool hasPackPieces = false;
         for (auto& item : outfit.items) {
+            if (item.crafted && !item.crafted->Empty()) {
+                hasPackPieces = true;
+                if (!item.crafted->effects.empty()) hasEnchanted = true;
+            }
             if (auto* armor = item.Resolve()) {
-                if (armor->formEnchanting) { hasEnchanted = true; break; }
+                if (armor->formEnchanting) hasEnchanted = true;
             }
         }
         arr.push_back({
@@ -2164,7 +2429,8 @@ void TailorUI::SendOutfits()
             {"armorRating", CalcOutfitArmorRating(outfit)},
             {"categories", catNames},
             {"categoryIds", categoryIds},
-            {"hasEnchanted", hasEnchanted}
+            {"hasEnchanted", hasEnchanted},
+            {"hasPackPieces", hasPackPieces}
         });
     }
 
@@ -2200,13 +2466,11 @@ void TailorUI::SendCategoryOutfits(int categoryId)
 
 void TailorUI::SendArmorPlugins()
 {
-
-    auto plugins = OutfitStore::GetSingleton().GetArmorPluginNames();
-
+    // The mods with named armor to offer, less the blacklist.
     nlohmann::json arr = nlohmann::json::array();
-    for (auto& name : plugins) {
-        if (IsBlacklisted(name)) continue;
-        arr.push_back(name);
+    for (const auto& plugin : OutfitStore::GetSingleton().GetArmorPluginCounts()) {
+        if (IsBlacklisted(plugin.plugin)) continue;
+        arr.push_back(plugin.plugin);
     }
 
     Publish("tailorSetArmorPlugins", arr);
@@ -2219,26 +2483,7 @@ void TailorUI::SendArmorForPlugin(const std::string& plugin)
 
     nlohmann::json arr = nlohmann::json::array();
     for (auto& item : armors) {
-        std::string armorType = "Unknown";
-        auto* armor = item.Resolve();
-        if (armor) {
-            switch (armor->GetArmorType()) {
-            case RE::BGSBipedObjectForm::ArmorType::kLightArmor: armorType = "Light"; break;
-            case RE::BGSBipedObjectForm::ArmorType::kHeavyArmor: armorType = "Heavy"; break;
-            case RE::BGSBipedObjectForm::ArmorType::kClothing:   armorType = "Clothing"; break;
-            }
-        }
-        auto enchData = GetArmorEnchantData(armor);
-        arr.push_back({
-            {"formId", item.formId},
-            {"plugin", item.plugin},
-            {"name", item.name},
-            {"type", armorType},
-            {"slot", GetArmorSlotName(armor)},
-            {"armorRating", enchData["armorRating"]},
-            {"enchanted", enchData["enchanted"]},
-            {"enchantments", enchData["enchantments"]}
-        });
+        arr.push_back(PieceJson(item));
     }
 
     nlohmann::json data;
@@ -2275,29 +2520,30 @@ void TailorUI::SendOutfitData(int outfitId)
     data["items"] = nlohmann::json::array();
 
     for (auto& item : outfit->items) {
-        std::string armorType = "Unknown";
-        auto* armor = item.Resolve();
-        if (armor) {
-            switch (armor->GetArmorType()) {
-            case RE::BGSBipedObjectForm::ArmorType::kLightArmor: armorType = "Light"; break;
-            case RE::BGSBipedObjectForm::ArmorType::kHeavyArmor: armorType = "Heavy"; break;
-            case RE::BGSBipedObjectForm::ArmorType::kClothing:   armorType = "Clothing"; break;
-            }
-        }
-        auto enchData = GetArmorEnchantData(armor);
-        data["items"].push_back({
-            {"formId", item.formId},
-            {"plugin", item.plugin},
-            {"name", item.name},
-            {"type", armorType},
-            {"slot", GetArmorSlotName(armor)},
-            {"armorRating", enchData["armorRating"]},
-            {"enchanted", enchData["enchanted"]},
-            {"enchantments", enchData["enchantments"]}
-        });
+        data["items"].push_back(PieceJson(item));
     }
 
     Publish("tailorSetOutfitData", data);
+}
+
+void TailorUI::SendPackArmor(const ArmorItem* refused)
+{
+    // Every row is the player's own: fromPack, a count, and a quality word ("" when untempered or plain).
+    nlohmann::json arr = nlohmann::json::array();
+    for (const auto& row : Tailor::Player::PlayerPack::GetSingleton().List()) {
+        auto piece = PieceJson(row.item);
+        piece["count"] = row.count;
+        piece["fromPack"] = true;
+        if (!piece.contains("quality")) piece["quality"] = "";
+        arr.push_back(std::move(piece));
+    }
+
+    nlohmann::json data;
+    data["armors"] = arr;
+    // A take that found no copy left: the page drops what it was about to add.
+    data["refused"] = refused ? nlohmann::json{{"formId", refused->formId}, {"plugin", refused->plugin}} : nlohmann::json(nullptr);
+
+    Publish("tailorSetPackArmor", data);
 }
 
 void TailorUI::SendAllCategories()
@@ -2670,13 +2916,24 @@ void TailorUI::SendWigSituationData()
 void TailorUI::SendSettings()
 {
     const auto preferences = PreferenceStore::GetSingleton().Get();
+    const auto& settings = Settings::GetSingleton();
+    // The page closes Tailor on the hotkey itself, since Magelight mutes the keyboard device for every other listener
+    // while the page holds UI mode; the activate key goes as the virtual key the page's keydown carries.
+    const int activateVk = static_cast<int>(MapVirtualKeyA(settings.GetActivateKey(), MAPVK_VSC_TO_VK));
+    // The page also gets the chord's names, for Settings to show and to put on the brand line.
+    auto hotkey = Tailor::Magelight::ToJson(Tailor::Magelight::MakeHotkey(settings.GetModifierKey(), activateVk,
+        TailorAPI::IsHotkeyEnabled()));
+    hotkey["modifier"] = std::string(Tailor::Hotkey::ModifierName(settings.GetModifierKey()));
+    hotkey["key"] = Tailor::Hotkey::KeyName(activateVk, settings.GetActivateKey());
     Publish("tailorSetSettings", {{"disableFavorite", preferences.disableFavorite},
-        {"hideWeapons", preferences.hideWeapons}, {"hideHelmets", preferences.hideHelmets}});
+        {"hideWeapons", preferences.hideWeapons}, {"hideHelmets", preferences.hideHelmets},
+        {"performanceMode", preferences.performanceMode}, {"uiScale", preferences.uiScale}, {"hotkey", hotkey}});
 }
 
 // While outfits.json or library.json has saves off (a file Tailor couldn't fully read at startup), the screen
 // disables Create Outfit, Save, Delete, Set Sex, Copy, Import and the Categories page's Create, Save Name and Delete
-// Category, and Manage Outfits says why. Published at every open as a value,
+// Category, and Manage Outfits says why. While assignments.json has saves off, setting outfits still works for the
+// session and is lost at quit, so the Outfits page says so. Published at every open as a value,
 // since a toast sent while the menu opens is swallowed by the screen's reset.
 void TailorUI::SendLibraryState()
 {
@@ -2687,7 +2944,12 @@ void TailorUI::SendLibraryState()
         note = std::format("Read-only: Tailor couldn't fully read {}. See Tailor.log, fix it and restart.",
             !outfits && !library ? "outfits.json and library.json" : !outfits ? "outfits.json" : "library.json");
     }
-    Publish("tailorSetLibraryState", {{"readOnly", !outfits || !library}, {"note", note}});
+    std::string assignmentsNote;
+    if (!OutfitAssignments::GetSingleton().SaveAllowed()) {
+        assignmentsNote = "Tailor couldn't fully read assignments.json, so outfits set this session won't be kept. "
+                          "See Tailor.log, fix it and restart.";
+    }
+    Publish("tailorSetLibraryState", {{"readOnly", !outfits || !library}, {"note", note}, {"assignmentsNote", assignmentsNote}});
 }
 
 // ================================================================
@@ -2796,14 +3058,14 @@ bool TailorUI::IsBlacklisted(const std::string& pluginName) const
 
 void TailorUI::SendBlacklistData()
 {
-
-    auto plugins = OutfitStore::GetSingleton().GetArmorPluginNames();
-
+    // Every mod with named armor, blacklisted or not (a blacklisted one must stay listed to be let back in), with the
+    // count its row shows.
     nlohmann::json arr = nlohmann::json::array();
-    for (auto& name : plugins) {
+    for (const auto& plugin : OutfitStore::GetSingleton().GetArmorPluginCounts()) {
         arr.push_back({
-            {"name", name},
-            {"blacklisted", IsBlacklisted(name)}
+            {"name", plugin.plugin},
+            {"armorCount", plugin.armors},
+            {"blacklisted", IsBlacklisted(plugin.plugin)}
         });
     }
 

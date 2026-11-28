@@ -19,6 +19,10 @@ namespace Tailor::Player
         friend bool operator==(const CopyKey&, const CopyKey&) = default;
     };
 
+    // Where a piece the player took out of the pack was before: in no record, in the wardrobe's own gear,
+    // in its own-gear note, or in the helmet ledger. It goes back to the same place.
+    enum class PackOrigin : std::uint8_t { Pack, OwnGear, OwnGearNote, Helmets };
+
     enum class Hand : std::uint8_t { Right, Left };
 
     // A weapon, torch or spell an outfit's shield pushed out of a hand.

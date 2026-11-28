@@ -74,7 +74,7 @@ Both are **thread safe**. Call them from your input handler, a worker thread,
 wherever. Same for the other two.
 
 **`SetTailorHotkeyEnabled(bool)`** turns Tailor's own configurable keyboard
-hotkey (Shift+Z by default) on and off.
+hotkey (Shift+X by default) on and off.
 
 **`IsTailorOpen()`** reports whether the UI is currently open.
 
@@ -428,7 +428,7 @@ Adds a new outfit with no pieces to the player's Tailor library; add its pieces 
 Bool Function AddArmorToOutfit(String asOutfit, Armor akArmor) Global Native
 ```
 
-Adds a piece to the outfit, and dresses everyone wearing it again so they show it. The armor must come from a plugin: one the game created while running (an armor the player enchanted, for one) has no plugin, and is refused.
+Adds a piece to the outfit, and dresses everyone wearing it again so they show it. The armor must come from a plugin: one the game created while running (an armor the player enchanted, for one) has no plugin, and is refused. The piece goes in as a plain armor record: it carries no enchantment, name or tempering of its own, whatever the player once made of it.
 
 - **Needs:** API version 1.0
 - `asOutfit`: the outfit's name
@@ -441,7 +441,7 @@ Adds a piece to the outfit, and dresses everyone wearing it again so they show i
 Bool Function RemoveArmorFromOutfit(String asOutfit, Armor akArmor) Global Native
 ```
 
-Removes a piece from the outfit, and dresses everyone wearing it again. Removing the last piece leaves the outfit empty; it is not deleted, and in a situation pool it can still be picked at random and dress someone in nothing.
+Removes a piece from the outfit, and dresses everyone wearing it again. Removing the last piece leaves the outfit empty; it is not deleted, and in a situation pool it can still be picked at random and dress someone in nothing. It removes the piece of that armor record with whatever it carried, such as an enchantment the player made, and leaves the other pieces as they are.
 
 - **Needs:** API version 1.0
 - `asOutfit`: the outfit's name

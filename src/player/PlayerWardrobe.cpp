@@ -1,5 +1,6 @@
 #include "player/PlayerWardrobe.h"
 #include "events/SituationHelmets.h"
+#include "outfit/CraftedGear.h"
 #include "player/PlayerHands.h"
 #include "player/PlayerSituationPolicy.h"
 
@@ -144,6 +145,26 @@ namespace Tailor::Player
             return it == counts.end() ? 0 : it->second;
         }
 
+        // A Tailor copy of this armor that carries the piece.
+        std::optional<CopyKey> CraftedCopy(RE::Actor* actor, const std::vector<CopyKey>& tailorCopies, std::uint32_t form,
+            const Tailor::Outfits::CraftedPiece& piece)
+        {
+            for (const auto& key : tailorCopies) {
+                if (key.form != form) continue;
+                const auto copy = Find(actor, key);
+                if (copy.extra && Tailor::Outfits::SameCrafted(Tailor::Outfits::ReadCrafted(copy.extra), piece)) return key;
+            }
+            return std::nullopt;
+        }
+
+        // Tailor's tag on a list not added yet, as Tag gives a copy in the inventory.
+        CopyKey TagList(RE::Actor* actor, RE::TESObjectARMO* armor, RE::ExtraDataList* list)
+        {
+            auto* id = new RE::ExtraUniqueID(actor->GetFormID(), actor->GetInventoryChanges()->GetNextUniqueID());
+            list->Add(id);
+            return {armor->GetFormID(), id->baseID, id->uniqueID};
+        }
+
         // After the equip manager put on a copy of its choosing: that copy, tagged.
         std::optional<CopyKey> TagWorn(RE::Actor* actor, RE::TESObjectARMO* armor, const std::vector<CopyKey>& taken)
         {
@@ -162,7 +183,7 @@ namespace Tailor::Player
         return singleton;
     }
 
-    bool PlayerWardrobe::DressItems(RE::Actor* player, const std::vector<RE::TESObjectARMO*>& items)
+    bool PlayerWardrobe::DressItems(RE::Actor* player, const std::vector<RE::TESObjectARMO*>& items, const CraftedByForm& crafted)
     {
         // Own Gear is what the player wore before Tailor dressed them. Recorded now, it replaces
         // the poll's note from before any beast form.
@@ -186,19 +207,52 @@ namespace Tailor::Player
             if (!armor) continue;
             const auto form = armor->GetFormID();
             if (std::ranges::any_of(chosen, [form](const CopyKey& key) { return key.form == form; })) continue;
+            // What of the piece this game can build: effects from a plugin that isn't loaded never reach a copy.
+            // A piece with nothing left is the armor plain.
+            std::optional<Tailor::Outfits::CraftedPiece> wanted;
+            if (const auto it = crafted.find(form); it != crafted.end()) {
+                wanted = Tailor::Outfits::Buildable(it->second);
+                if (wanted->Empty()) wanted.reset();
+            }
+            const auto* piece = wanted ? &*wanted : nullptr;
+            // A Tailor copy carrying crafted data is never the armor plain.
+            const auto craftedTailorCopy = [&](const CopyKey& key) {
+                return Contains(_state.tailorCopies, key) && Tailor::Outfits::ReadCrafted(Find(player, key).extra).has_value();
+            };
+            if (!piece) {
+                // Such copies go back now, or during a preview come off and wait for Cancel, and the plain rules
+                // below run as for any armor.
+                std::vector<CopyKey> kept;
+                for (const auto& key : _state.tailorCopies) {
+                    if (key.form != form || !craftedTailorCopy(key)) {
+                        kept.push_back(key);
+                    } else if (_preview && Contains(_preview->state.tailorCopies, key)) {
+                        Unequip(player, key);
+                        kept.push_back(key);
+                    } else {
+                        TakeBack(player, key);
+                    }
+                }
+                _state.tailorCopies = std::move(kept);
+            }
             std::optional<CopyKey> pick;
+            // A crafted piece is never a copy the player owns, so steps 1 to 4 pass it by: only Tailor's
+            // copy carrying it is worn. One of Tailor's with other data is not chosen, so it goes back below.
+            if (piece) pick = CraftedCopy(player, _state.tailorCopies, form, *piece);
             // 1. A copy already worn, the player's or Tailor's.
-            for (const auto& key : worn) {
-                if (key.form == form) { pick = key; break; }
+            if (!piece) {
+                for (const auto& key : worn) {
+                    if (key.form == form && !craftedTailorCopy(key) && Find(player, key).armor) { pick = key; break; }
+                }
             }
             // 2. The copy the player wore in Own Gear.
-            if (!pick) {
+            if (!pick && !piece) {
                 for (const auto& key : _state.ownGear) {
                     if (key.form == form && Find(player, key).armor) { pick = key; break; }
                 }
             }
             // 3. The player's own best copy with extra data.
-            if (!pick) {
+            if (!pick && !piece) {
                 Instance best;
                 int bestRank = -1;
                 for (const auto& copy : Copies(player, armor)) {
@@ -215,27 +269,79 @@ namespace Tailor::Player
                 }
             }
             // 4. A Tailor copy already in the inventory.
-            if (!pick) {
+            if (!pick && !piece) {
                 for (const auto& key : _state.tailorCopies) {
-                    if (key.form == form && Find(player, key).armor) { pick = key; break; }
+                    if (key.form == form && Find(player, key).armor && !craftedTailorCopy(key)) { pick = key; break; }
                 }
             }
+            // Crafted Tailor copies kept for Cancel are not copies the player owns.
+            std::int32_t waiting = 0;
+            if (!piece) {
+                for (const auto& key : _state.tailorCopies) {
+                    if (key.form == form && Find(player, key).armor && craftedTailorCopy(key)) ++waiting;
+                }
+            }
+            // A plain copy added through a list that carries only Tailor's tag: the equip manager must not choose
+            // while a crafted copy waits for Cancel.
+            bool bare = waiting > 0;
+            bool add = false;
             if (pick) {
                 Equip(player, *pick);
-            } else if (Count(player, armor) > 0) {
+            } else if (!piece && Count(player, armor) - waiting > 0) {
                 // Plain copies carry no extra data: the equip manager picks one.
                 RE::ActorEquipManager::GetSingleton()->EquipObject(player, armor, nullptr, 1, nullptr, false, false, false, true);
                 pick = TagWorn(player, armor, chosen);
+                // It picked the crafted copy waiting for Cancel: that one comes off and keeps waiting.
+                if (pick && craftedTailorCopy(*pick)) {
+                    Unequip(player, *pick);
+                    pick.reset();
+                    add = bare = true;
+                }
             } else {
-                // 5. The player owns none: add one, tagged as Tailor's.
-                player->AddObjectToContainer(armor, nullptr, 1, nullptr);
-                RE::ActorEquipManager::GetSingleton()->EquipObject(player, armor, nullptr, 1, nullptr, false, false, false, true);
-                pick = TagWorn(player, armor, chosen);
-                if (pick) {
-                    _state.tailorCopies.push_back(*pick);
+                add = true;
+            }
+            if (add) {
+                // 5. The player owns none, or the piece is crafted: add one, tagged as Tailor's. A crafted
+                // piece's copy carries its enchantment, name and tempering; the engine owns the list once added.
+                auto* list = piece ? Tailor::Outfits::NewCraftedList(*piece) : bare ? Tailor::Outfits::NewCraftedList({}) : nullptr;
+                if (piece && !list) logger::warn("PlayerWardrobe: no crafted copy of {:08X} could be made; adding a plain one", form);
+                std::vector<RE::ExtraDataList*> before;
+                for (const auto& copy : Copies(player, armor)) before.push_back(copy.extra);
+                RE::ExtraDataList* added = nullptr;
+                std::optional<CopyKey> listKey;
+                if (list) {
+                    // Tagged before the add: a list with its own unique ID equals no copy the player owns, so the
+                    // engine keeps the copy apart, and the key finds it.
+                    listKey = TagList(player, armor, list);
+                    player->AddObjectToContainer(armor, list, 1, nullptr);
+                    added = Find(player, *listKey).extra;
+                    if (std::ranges::find(before, added) != before.end()) added = nullptr;
+                } else if (!bare) {
+                    player->AddObjectToContainer(armor, nullptr, 1, nullptr);
+                }
+                if ((list || bare) && !added) {
+                    // Never let the equip manager choose here: a copy Tailor can't name as its own is neither worn
+                    // nor recorded, and the piece counts as one that did not go on.
+                    logger::warn("PlayerWardrobe: no copy of {:08X} Tailor could name as its own was added; nothing is worn for it", form);
                 } else {
-                    // Refused (race, a locked slot): the copy goes straight back.
-                    player->RemoveItem(armor, 1, RE::ITEM_REMOVE_REASON::kRemove, nullptr, nullptr);
+                    RE::ActorEquipManager::GetSingleton()->EquipObject(player, armor, added, 1, nullptr, false, false, false, true);
+                    if (listKey) {
+                        if (IsWorn(player, *listKey)) pick = listKey;
+                    } else {
+                        pick = TagWorn(player, armor, chosen);
+                        // The plain copy added when no crafted list could be made: never a copy that was here before the add.
+                        if (piece && pick && std::ranges::find(before, Find(player, *pick).extra) != before.end()) {
+                            Unequip(player, *pick);
+                            pick.reset();
+                        }
+                    }
+                    if (pick) {
+                        _state.tailorCopies.push_back(*pick);
+                    } else {
+                        // Refused (race, a locked slot): the copy goes straight back, found by its key when it has one.
+                        if (listKey) TakeBack(player, *listKey);
+                        else player->RemoveItem(armor, 1, RE::ITEM_REMOVE_REASON::kRemove, added, nullptr);
+                    }
                 }
             }
             if (pick) chosen.push_back(*pick);
@@ -271,11 +377,11 @@ namespace Tailor::Player
     }
 
     bool PlayerWardrobe::Dress(RE::Actor* player, const std::vector<RE::TESObjectARMO*>& items, int outfitId,
-        std::vector<PieceKey> pieces)
+        std::vector<PieceKey> pieces, const CraftedByForm& crafted)
     {
         std::lock_guard lock(_mutex);
         if (!player) return false;
-        const bool complete = DressItems(player, items);
+        const bool complete = DressItems(player, items, crafted);
         _state.wornOutfitId = outfitId;
         _state.wornOutfitPieces = std::move(pieces);
         return complete;
@@ -417,11 +523,11 @@ namespace Tailor::Player
         return true;
     }
 
-    bool PlayerWardrobe::PreviewItems(RE::Actor* player, const std::vector<RE::TESObjectARMO*>& items)
+    bool PlayerWardrobe::PreviewItems(RE::Actor* player, const std::vector<RE::TESObjectARMO*>& items, const CraftedByForm& crafted)
     {
         std::lock_guard lock(_mutex);
         if (!player || !_preview) return false;
-        return DressItems(player, items);
+        return DressItems(player, items, crafted);
     }
 
     bool PlayerWardrobe::EndPreview(RE::Actor* player, bool keep, int outfitId, std::vector<PieceKey> pieces)
@@ -519,6 +625,42 @@ namespace Tailor::Player
         std::vector<std::uint32_t> forms;
         for (const auto& key : _chosen) forms.push_back(key.form);
         return forms;
+    }
+
+    std::vector<CopyKey> PlayerWardrobe::PreviewWornAtStart() const
+    {
+        std::lock_guard lock(_mutex);
+        return _preview ? _preview->worn : std::vector<CopyKey>{};
+    }
+
+    PackOrigin PlayerWardrobe::ForgetCopy(const CopyKey& key)
+    {
+        std::lock_guard lock(_mutex);
+        const auto forget = [&](WardrobeState& state) {
+            PackOrigin origin = PackOrigin::Pack;
+            if (std::erase(state.ownGear, key)) origin = PackOrigin::OwnGear;
+            if (std::erase(state.ownGearNote, key) && origin == PackOrigin::Pack) origin = PackOrigin::OwnGearNote;
+            return origin;
+        };
+        const auto origin = forget(_state);
+        if (_preview) {
+            const auto saved = forget(_preview->state);
+            if (origin == PackOrigin::Pack) return saved;
+        }
+        return origin;
+    }
+
+    void PlayerWardrobe::EnterCopy(PackOrigin origin, const CopyKey& key)
+    {
+        std::lock_guard lock(_mutex);
+        const auto enter = [&](WardrobeState& state) {
+            // Own Gear holds copies only while one of Tailor's outfits is on; the note only while there is none.
+            if (origin == PackOrigin::OwnGear && state.ownGearRecorded && !Contains(state.ownGear, key)) state.ownGear.push_back(key);
+            if (origin == PackOrigin::OwnGearNote && !state.ownGearRecorded && !Contains(state.ownGearNote, key))
+                state.ownGearNote.push_back(key);
+        };
+        enter(_state);
+        if (_preview) enter(_preview->state);
     }
 
     void PlayerWardrobe::SetState(WardrobeState state)

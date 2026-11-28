@@ -52,6 +52,17 @@ namespace
         return pieces;
     }
 
+    // The outfit's crafted pieces, by the armor's runtime FormID, as the wardrobe matches them.
+    Tailor::Player::CraftedByForm CraftedOf(const std::vector<ArmorItem>& items)
+    {
+        Tailor::Player::CraftedByForm crafted;
+        for (const auto& item : items) {
+            if (!item.crafted || item.crafted->Empty()) continue;
+            if (auto* form = item.Resolve()) crafted[form->GetFormID()] = *item.crafted;
+        }
+        return crafted;
+    }
+
     // Why CanDress turns the player down, for the log.
     const char* WhyNotDressable(RE::Actor* player)
     {
@@ -159,8 +170,9 @@ bool OutfitManager::ApplyPlayerOutfit(RE::Actor* player, const CustomOutfit& out
     }
     // Dressing Room choices are previews until Set. A piece the game refuses is
     // named by the audit; retrying would not change the answer.
-    const bool complete = wardrobe.IsPreviewing() ? wardrobe.PreviewItems(player, items)
-                                                  : wardrobe.Dress(player, items, outfit.id, PiecesOf(outfit));
+    const auto crafted = CraftedOf(outfit.items);
+    const bool complete = wardrobe.IsPreviewing() ? wardrobe.PreviewItems(player, items, crafted)
+                                                  : wardrobe.Dress(player, items, outfit.id, PiecesOf(outfit), crafted);
     RefreshPlayerModel(player);
     NotifyOutfitChanged(player);
     QueuePlayerEquipmentAudit(player, items);
@@ -270,6 +282,7 @@ void OutfitManager::BeginPlayerCreateOutfit(RE::Actor* player)
     _createSessionEnding = false;
     ++_createSessionGeneration;
     _editOutfit.desiredItems.clear();
+    _editOutfit.crafted.clear();
     logger::info("BeginCreateOutfit: ready for the player");
 }
 
@@ -289,7 +302,7 @@ bool OutfitManager::PreviewPlayerItems(RE::Actor* player, const std::vector<RE::
         logger::warn("Create/Edit: the player's headgear is still being put back; the preview waits");
         return false;
     }
-    const bool complete = Tailor::Player::PlayerWardrobe::GetSingleton().PreviewItems(player, armor);
+    const bool complete = Tailor::Player::PlayerWardrobe::GetSingleton().PreviewItems(player, armor, _editOutfit.crafted);
     RefreshPlayerModel(player);
     NotifyOutfitChanged(player);
     QueuePlayerEquipmentAudit(player, armor);
@@ -313,6 +326,7 @@ void OutfitManager::EndPlayerCreateOutfit(RE::Actor* player)
 {
     CancelPlayerPreview(player);
     _editOutfit.desiredItems.clear();
+    _editOutfit.crafted.clear();
     _createSessionActor = RE::ActorHandle{};
     _createSessionActive = false;
     _createSessionEnding = false;

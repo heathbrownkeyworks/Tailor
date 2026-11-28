@@ -57,6 +57,9 @@ public:
     void AddItemToCreateOutfit(RE::Actor* actor, const ArmorItem& item);
     void RemoveItemFromCreateOutfit(RE::Actor* actor, const ArmorItem& item);
     void LoadCreateOutfitItems(RE::Actor* actor, const std::vector<ArmorItem>& items);
+    // After a pack piece is taken with the player as the edit target: the copy the try-on put on may have been the one
+    // taken, so the player is dressed again from the edit outfit's items. Nothing for an NPC.
+    void RefreshPlayerCreatePreview();
 
     // --- Cycling custom outfits ---
     struct CycleState
@@ -124,6 +127,8 @@ private:
         RE::BGSOutfit* primary   = nullptr;
         RE::BGSOutfit* alternate = nullptr;
         std::vector<RE::TESForm*> desiredItems;
+        // The crafted pieces among desiredItems, by the armor's runtime FormID (an outfit holds a record once).
+        std::unordered_map<RE::FormID, Tailor::Outfits::CraftedPiece> crafted;
     };
 
     struct DefaultOutfitState
@@ -195,12 +200,18 @@ private:
     // Tailor's control (an undress mod redressing, ResetInventory) then dresses them
     // in whoever was dressed last.
     std::unordered_map<RE::FormID, OutfitPair> _actorOutfits;
+    // What each runtime outfit's crafted pieces are, by the BGSOutfit's FormID: set as a flush fills the outfit, read
+    // when the engine's copies of it are made (InitializeHiddenOutfitItems).
+    std::unordered_map<RE::FormID, decltype(OutfitPair::crafted)> _craftedByOutfit;
     std::unordered_map<RE::FormID, DefaultOutfitState> _dataLoadedDefaultOutfits;
     // See IsReturningToOwnOutfit. Runtime only: before a load, PrepareForGameLoad takes Tailor's outfits off
     // everyone, and gives an NPC with no assignment their own.
     std::unordered_set<RE::FormID> _returnToOwnOutfit;
     mutable std::unordered_map<RE::FormID, std::uint64_t> _equipmentAudits;
     mutable std::uint64_t _nextEquipmentAudit = 0;
+    // Whether the dress underway is the situation flow's (automatic) or Tailor's own or a mod's, for the
+    // equipment audit's verdict a second later (Tailor::Situations::JudgeDressAudit).
+    bool _automaticDress = false;
 
     RE::BGSOutfit*  _flushOutfit = nullptr;
     RE::BGSOutfit*  _preCreateOutfit = nullptr;
@@ -214,6 +225,7 @@ private:
     RE::BGSOutfit*               _preCycleSleepOutfit = nullptr;
     RE::BGSOutfit*               _preCreateSleepOutfit = nullptr;
     std::vector<RE::TESForm*>     _preCycleOutfitItems;
+    decltype(OutfitPair::crafted) _preCycleCrafted;
     bool                         _preCycleStateCaptured = false;
     bool                         _preCycleDefaultWasActorPair = false;
     bool                         _preCycleSleepWasActorPair = false;

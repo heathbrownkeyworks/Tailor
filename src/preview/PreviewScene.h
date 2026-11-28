@@ -14,6 +14,8 @@ namespace Tailor::Preview
             const RE::NiPoint3& approach, const RE::NiPoint3& center,
             float distance, float fov, std::int64_t now, bool appearanceChanged);
         void End() noexcept;
+        // Begin failed because the game found no backdrop mesh (Tailor/Preview/tailor_brown_plane.nif).
+        [[nodiscard]] bool BackdropMissing() const noexcept { return _backdropMissing; }
     private:
         bool Fit(const RE::NiPoint3& camera, const RE::NiPoint3& approach,
             const RE::NiPoint3& center, float distance, float fov);
@@ -32,7 +34,7 @@ namespace Tailor::Preview
         RE::NiPointer<RE::NiAVObject> _actorRoot;
         std::array<RE::NiPointer<RE::NiPointLight>, 2> _lights;
         VisibilityLedger<RE::NiPointer<RE::NiAVObject>> _hidden;
-        // The player's weapons, quiver, torch and scabbards while the player is the target. The
+        // The target's weapons, quiver, torch and scabbards, the player's or an NPC's. The
         // world ledger cannot hold them: it never hides anything under the target's root.
         VisibilityLedger<RE::NiPointer<RE::NiAVObject>> _weapons;
         std::unordered_map<RE::NiAVObject*, RE::NiPointer<RE::NiAVObject>> _alwaysDraw;
@@ -41,6 +43,6 @@ namespace Tailor::Preview
         std::uint64_t _worldFeederReculls{0};
         RE::TESObjectCELL* _cell{nullptr}; // identity only, session ends on cell change
         bool _logged{false};
-        bool _hideWeapons{false};
+        bool _backdropMissing{false};
     };
 }

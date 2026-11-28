@@ -33,6 +33,10 @@ public:
     [[nodiscard]] std::vector<Tailor::Wigs::HeadwearCopy> Copies(RE::FormID actorId) const;
     // Drops this actor's copies without putting them back: they are dead.
     void Forget(RE::FormID actorId);
+    // The pack: a copy the player took out leaves the ledger (true when it was there), and one put back joins it
+    // again, only while the actor still has an entry.
+    bool ForgetCopy(RE::FormID actorId, const Tailor::Wigs::HeadwearCopy& copy);
+    void EnterCopy(RE::FormID actorId, const Tailor::Wigs::HeadwearCopy& copy);
 
     // The co-save. `Load` replaces the ledger, resolving form IDs for this load order and dropping what
     // no longer resolves; `Clear` empties it before any load and on a new game.

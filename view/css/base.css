@@ -1,0 +1,167 @@
+/* Tailor's Forgefire skin: warm panels lit from below, iron plates, one molten accent.
+   Laid out on a 1600x900 stage; js/fit.js zooms the stage to the screen. */
+
+/* ── Fonts (WOFF: Ultralight does not decode WOFF2) ───────────────────── */
+@font-face { font-family: 'Sofia Sans Semi Condensed'; font-weight: 500; src: url(../fonts/sofia-sans-semi-condensed-latin-500-normal.woff) format('woff'); unicode-range: U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD; }
+@font-face { font-family: 'Sofia Sans Semi Condensed'; font-weight: 600; src: url(../fonts/sofia-sans-semi-condensed-latin-600-normal.woff) format('woff'); unicode-range: U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD; }
+@font-face { font-family: 'Sofia Sans Semi Condensed'; font-weight: 700; src: url(../fonts/sofia-sans-semi-condensed-latin-700-normal.woff) format('woff'); unicode-range: U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD; }
+@font-face { font-family: 'Sofia Sans Semi Condensed'; font-weight: 500; src: url(../fonts/sofia-sans-semi-condensed-latin-ext-500-normal.woff) format('woff'); unicode-range: U+0100-02BA,U+02BD-02C5,U+02C7-02CC,U+02CE-02D7,U+02DD-02FF,U+0304,U+0308,U+0329,U+1D00-1DBF,U+1E00-1E9F,U+1EF2-1EFF,U+2020,U+20A0-20AB,U+20AD-20C0,U+2113,U+2C60-2C7F,U+A720-A7FF; }
+@font-face { font-family: 'Sofia Sans Semi Condensed'; font-weight: 600; src: url(../fonts/sofia-sans-semi-condensed-latin-ext-600-normal.woff) format('woff'); unicode-range: U+0100-02BA,U+02BD-02C5,U+02C7-02CC,U+02CE-02D7,U+02DD-02FF,U+0304,U+0308,U+0329,U+1D00-1DBF,U+1E00-1E9F,U+1EF2-1EFF,U+2020,U+20A0-20AB,U+20AD-20C0,U+2113,U+2C60-2C7F,U+A720-A7FF; }
+@font-face { font-family: 'Sofia Sans Semi Condensed'; font-weight: 700; src: url(../fonts/sofia-sans-semi-condensed-latin-ext-700-normal.woff) format('woff'); unicode-range: U+0100-02BA,U+02BD-02C5,U+02C7-02CC,U+02CE-02D7,U+02DD-02FF,U+0304,U+0308,U+0329,U+1D00-1DBF,U+1E00-1E9F,U+1EF2-1EFF,U+2020,U+20A0-20AB,U+20AD-20C0,U+2113,U+2C60-2C7F,U+A720-A7FF; }
+@font-face { font-family: 'Sofia Sans Semi Condensed'; font-weight: 500; src: url(../fonts/sofia-sans-semi-condensed-cyrillic-500-normal.woff) format('woff'); unicode-range: U+0301,U+0400-045F,U+0490-0491,U+04B0-04B1,U+2116; }
+@font-face { font-family: 'Sofia Sans Semi Condensed'; font-weight: 600; src: url(../fonts/sofia-sans-semi-condensed-cyrillic-600-normal.woff) format('woff'); unicode-range: U+0301,U+0400-045F,U+0490-0491,U+04B0-04B1,U+2116; }
+@font-face { font-family: 'Sofia Sans Semi Condensed'; font-weight: 700; src: url(../fonts/sofia-sans-semi-condensed-cyrillic-700-normal.woff) format('woff'); unicode-range: U+0301,U+0400-045F,U+0490-0491,U+04B0-04B1,U+2116; }
+@font-face { font-family: 'Sofia Sans Semi Condensed'; font-weight: 500; src: url(../fonts/sofia-sans-semi-condensed-cyrillic-ext-500-normal.woff) format('woff'); unicode-range: U+0460-052F,U+1C80-1C8A,U+20B4,U+2DE0-2DFF,U+A640-A69F,U+FE2E-FE2F; }
+@font-face { font-family: 'Sofia Sans Semi Condensed'; font-weight: 600; src: url(../fonts/sofia-sans-semi-condensed-cyrillic-ext-600-normal.woff) format('woff'); unicode-range: U+0460-052F,U+1C80-1C8A,U+20B4,U+2DE0-2DFF,U+A640-A69F,U+FE2E-FE2F; }
+@font-face { font-family: 'Sofia Sans Semi Condensed'; font-weight: 700; src: url(../fonts/sofia-sans-semi-condensed-cyrillic-ext-700-normal.woff) format('woff'); unicode-range: U+0460-052F,U+1C80-1C8A,U+20B4,U+2DE0-2DFF,U+A640-A69F,U+FE2E-FE2F; }
+@font-face { font-family: 'Sofia Sans Semi Condensed'; font-weight: 500; src: url(../fonts/sofia-sans-semi-condensed-greek-500-normal.woff) format('woff'); unicode-range: U+0370-0377,U+037A-037F,U+0384-038A,U+038C,U+038E-03A1,U+03A3-03FF; }
+@font-face { font-family: 'Sofia Sans Semi Condensed'; font-weight: 600; src: url(../fonts/sofia-sans-semi-condensed-greek-600-normal.woff) format('woff'); unicode-range: U+0370-0377,U+037A-037F,U+0384-038A,U+038C,U+038E-03A1,U+03A3-03FF; }
+@font-face { font-family: 'Sofia Sans Semi Condensed'; font-weight: 700; src: url(../fonts/sofia-sans-semi-condensed-greek-700-normal.woff) format('woff'); unicode-range: U+0370-0377,U+037A-037F,U+0384-038A,U+038C,U+038E-03A1,U+03A3-03FF; }
+
+/* ── Forgefire's tokens, under the page's own names ─────────────────────
+   Tailor's Forgefire skin: warm panels lit from below, iron plates, one molten accent.
+   Every gradient's stops are tokens of their own so the contrast test can read them; the
+   composites below are built from the stops. rgba(), not rgb(r g b / a): Ultralight. */
+:root {
+    --nd-font: 'Sofia Sans Semi Condensed', 'Segoe UI', 'Microsoft YaHei UI', 'Yu Gothic UI', 'Malgun Gothic', sans-serif;
+    --nd-mono: 'Sofia Sans Semi Condensed', 'Segoe UI', sans-serif;
+
+    /* Surfaces */
+    --nd-void: #0e0804;                 /* the scrim's ground */
+    --nd-ink: #1c120b;                  /* a plain panel ground */
+    --nd-ink-solid: #33200f;            /* menus and modals */
+    --nd-line: rgba(255, 176, 102, .16);
+    --nd-line-soft: rgba(255, 176, 102, .09);
+    --nd-line-strong: rgba(255, 176, 102, .3);
+
+    /* The ink ladder, warm */
+    --nd-text: #fff4e6;
+    --nd-text-2: #ecd9c2;
+    --nd-text-3: #bfa58a;
+    --nd-muted: #bfa58a;
+    --nd-faint: #ab9279;                /* not on a head bar: 4.1 to one there */
+
+    /* Molten: focus, the active page, the selected row, the primary button. Dark ink on it. */
+    --nd-ember: #ff8a1f;
+    --nd-ember-hi: #ffc24a;
+    --nd-slag: #e2472b;
+    --nd-on-ember: #2a0f00;
+    --nd-ember-pale: #ffd9b0;           /* "of 12" beside a count, in the dark pill on the molten row */
+    --nd-ember-line: rgba(255, 194, 74, .55);
+    --nd-select: linear-gradient(90deg, rgba(255, 138, 31, .14), rgba(255, 138, 31, .05) 60%, transparent);
+    --nd-focus: #fff4e6;
+    --nd-focus-back: #140c07;           /* the near-black line beside the ring */
+
+    /* Gradient stops */
+    --nd-panel-a: #2e1e13;  --nd-panel-b: #1c120b;  --nd-panel-c: #140c07;
+    --nd-head-a: #4b2f1b;   --nd-head-b: #33200f;
+    --nd-plate-a: #2c1d13;  --nd-plate-b: #21150d;
+    --nd-plate-hover-a: #3d2616;  --nd-plate-hover-b: #2a1a0f;
+    --nd-molten-a: #ffc24a; --nd-molten-b: #ff9a2e; --nd-molten-c: #f2741f; --nd-molten-d: #e2572b;
+    --nd-btn-a: #ffd166;    --nd-btn-b: #ff9a2e;    --nd-btn-c: #ee6a1c;
+    --nd-iron-a: #5a3f2b;   --nd-iron-b: #3a2819;   --nd-iron-c: #2b1c11;   --nd-iron-edge: #7a5334;
+    --nd-danger-a: #7d2a1c; --nd-danger-b: #55190f; --nd-danger-c: #3f110a; --nd-danger-edge: #b5503c;
+    --nd-bone-a: #fff1d6;   --nd-bone-b: #d9b98c;   --nd-bone-lip: #6b4a2a;  --nd-bone-ink: #2a1608;   /* key caps */
+    --nd-tab-a: #4a2c16;    --nd-tab-b: #2a180c;    --nd-tab-c: #1b0f07;     /* the active strip tab's plate */
+
+    /* Forged edges and wells */
+    --nd-molten-edge: #ffe0a0;          /* the edge of every molten fill */
+    --nd-molten-lip: #7a2c06;           /* the lip under a molten button */
+    --nd-lip-color: #0d0704;            /* the dark lip under iron */
+    --nd-iron-edge-hover: #c98a52;
+    --nd-iron-light: rgba(255, 226, 190, .2);    /* the iron controls' top highlight: selects, tabs, segments, chips */
+    --nd-prompt-light: rgba(255, 226, 190, .22); /* a prompt's, a touch brighter on the small plate */
+    --nd-molten-light: rgba(255, 244, 214, .65);    /* the top highlight on molten fills */
+    --nd-molten-light-hi: rgba(255, 244, 214, .85); /* the same, on a hovered molten button */
+    --nd-sheen: rgba(255, 244, 214, .55);  --nd-sheen-clear: rgba(255, 244, 214, 0);   /* the molten button's passing sheen */
+    --nd-note: rgba(255, 194, 74, .09);    /* the flare-edged note strips */
+    --nd-tile-a: #4a2f1b;   --nd-tile-b: #170d07;   /* a tile's well */
+    --nd-well-ground: #0f0905;          /* fields, check boxes, the switch's track, the swatch wells */
+
+    /* Composites, built from the stops */
+    --nd-panel-grad: radial-gradient(ellipse 90% 34% at 50% 104%, rgba(255, 120, 30, .22), rgba(255, 120, 30, 0) 70%), linear-gradient(180deg, var(--nd-panel-a) 0%, var(--nd-panel-b) 46%, var(--nd-panel-c) 100%);
+    --nd-head-grad: linear-gradient(180deg, var(--nd-head-a), var(--nd-head-b));
+    --nd-plate: linear-gradient(180deg, var(--nd-plate-a), var(--nd-plate-b));
+    --nd-plate-hover: linear-gradient(180deg, var(--nd-plate-hover-a), var(--nd-plate-hover-b));
+    --nd-molten-row: linear-gradient(90deg, var(--nd-molten-a) 0%, var(--nd-molten-b) 30%, var(--nd-molten-c) 68%, var(--nd-molten-d) 100%);
+    --nd-molten-btn: linear-gradient(180deg, var(--nd-btn-a) 0%, var(--nd-btn-b) 45%, var(--nd-btn-c) 100%);
+    --nd-iron: linear-gradient(180deg, var(--nd-iron-a), var(--nd-iron-b) 55%, var(--nd-iron-c));
+    --nd-danger-plate: linear-gradient(180deg, var(--nd-danger-a), var(--nd-danger-b) 55%, var(--nd-danger-c));
+    --nd-bone: linear-gradient(180deg, var(--nd-bone-a), var(--nd-bone-b));
+    --nd-tile: radial-gradient(circle at 50% 30%, var(--nd-tile-a), var(--nd-tile-b) 80%);
+    --nd-tab-plate: linear-gradient(180deg, var(--nd-tab-a) 0%, var(--nd-tab-b) 60%, var(--nd-tab-c) 100%);
+
+    /* Chip colours (the mockup's chip inks): text on a wash, or small fills; never a surface. */
+    --nd-rose: #ffd6e4;
+    --nd-steel: #d5e3ff;
+    --nd-mint: #c9f5d6;
+    --nd-lemon: #ffe6a8;
+    --nd-danger: #ff8f7a;
+    --nd-danger-text: #ffdcd3;
+    --nd-rating: #a9c6ff;               /* armor ratings */
+    --nd-magic: #5ff0b0;                /* enchanted names */
+
+    /* Depth: a lit top edge, a dark lip under what is pressed out, a real shadow for what floats */
+    --nd-lip: 0 3px 0 var(--nd-lip-color);
+    --nd-lip-sm: 0 2px 0 var(--nd-lip-color);     /* small controls: prompts, selects, tabs */
+    --nd-lip-up: 0 4px 0 var(--nd-lip-color);     /* a hovered button, lifted */
+    --nd-shadow-head: inset 0 1px 0 rgba(255, 220, 180, .16), 0 2px 0 rgba(0, 0, 0, .35);   /* head bars */
+    --nd-shadow-panel: inset 0 1px 0 rgba(255, 220, 180, .12), 0 24px 60px -20px rgba(0, 0, 0, .9);
+    --nd-shadow-panel-hover: inset 0 1px 0 rgba(255, 220, 180, .18), 0 0 0 1px rgba(255, 176, 102, .3);
+    --nd-well: inset 0 2px 6px rgba(0, 0, 0, .7);
+    --nd-shadow-float: 0 12px 32px -8px rgba(0, 0, 0, .7), 0 0 0 1px rgba(255, 176, 102, .16);
+    --nd-shadow-modal: 0 32px 80px -16px rgba(0, 0, 0, .85), 0 0 0 1px rgba(255, 176, 102, .16);
+    --nd-glow-soft: 0 0 18px -4px rgba(255, 138, 31, .6);
+    --nd-dot-grid: radial-gradient(rgba(255, 176, 102, .06) 1px, transparent 1.2px);
+
+    /* Shape */
+    --nd-radius-sm: 7px;
+    --nd-radius: 10px;
+
+    /* Motion: embers settle. Colour 220, transforms 160, glows 320, entrances 480; the long-tail ease-out. */
+    --nd-dur-fast: 160ms;
+    --nd-dur: 220ms;
+    --nd-dur-glow: 320ms;
+    --nd-dur-slow: 480ms;
+    --nd-ease: cubic-bezier(.16, 1, .3, 1);
+    --nd-ease-spring: cubic-bezier(.34, 1.56, .64, 1);
+    --nd-ease-exit: cubic-bezier(.4, 0, 1, 1);
+    --nd-track: .06em;
+    --nd-track-wide: .06em;
+}
+/* A Japanese game draws shared Han characters in Japanese forms. */
+html[lang|=ja] {
+    --nd-font: 'Sofia Sans Semi Condensed', 'Segoe UI', 'Yu Gothic UI', 'Microsoft YaHei UI', 'Malgun Gothic', sans-serif;
+}
+
+/* ── Reset and stage ─────────────────────────────────────────────────────── */
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; overflow: hidden; }
+html { color-scheme: dark; }
+body { background: transparent; color: var(--nd-text); font: 500 14px/1.4 var(--nd-font); -webkit-font-smoothing: antialiased; user-select: none; -webkit-user-select: none; cursor: default; }
+button { font: inherit; color: inherit; background: none; border: 0; padding: 0; margin: 0; cursor: pointer; text-align: inherit; }
+button:disabled { cursor: default; }
+input, select, textarea { font: inherit; color: inherit; background: none; border: 0; outline: 0; margin: 0; }
+[hidden] { display: none !important; }
+.app { position: fixed; left: 0; top: 0; width: 1600px; height: 900px; overflow: hidden; }
+.i { width: 1em; height: 1em; display: block; flex: none; }
+
+/* The browser mock's stand-in for the game, hidden in Magelight. */
+.world, .npc { display: none; }
+html.mock .world { display: block; position: absolute; inset: 0; background:
+    radial-gradient(ellipse 30% 42% at 50% 52%, rgba(150, 96, 46, .32), transparent 70%),
+    radial-gradient(ellipse 60% 36% at 50% 104%, rgba(80, 50, 26, .55), transparent 70%),
+    linear-gradient(180deg, #16120f 0%, #1d1814 50%, #0d0a08 100%); }
+html.mock .npc { display: block; position: absolute; left: 50%; top: 50%; height: 740px; transform: translate(-50%, -44%);
+    -webkit-mask-image: radial-gradient(ellipse 46% 50% at 50% 50%, #000 58%, transparent 100%);
+    mask-image: radial-gradient(ellipse 46% 50% at 50% 50%, #000 58%, transparent 100%); }
+
+/* Skyrim dims the world around what it shows you; the preview stays clear. */
+.scrim { position: absolute; inset: 0; pointer-events: none; background:
+    radial-gradient(ellipse 26% 56% at 50% 56%, transparent 30%, rgba(14, 8, 4, .5) 65%, rgba(14, 8, 4, .82) 100%); }
+
+/* ── Motion off for screenshots, and for Performance mode (Settings, off by default): the page never reads the OS's
+   reduced-motion setting. Every entrance ends on the element's own state, so nothing is left half drawn. ── */
+html.shots *, html.shots *::before, html.shots *::after { animation: none !important; transition: none !important; }
+html.perf *, html.perf *::before, html.perf *::after { animation: none !important; transition: none !important; }
+html.perf .ambient { display: none; }

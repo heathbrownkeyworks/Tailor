@@ -1,4 +1,5 @@
 #include "outfit/OutfitTransfer.h"
+#include "outfit/ArmorItemJson.h"
 #include "outfit/OutfitLibrary.h"
 #include "outfit/OutfitNamePolicy.h"
 #include "outfit/OutfitStore.h"
@@ -40,7 +41,7 @@ namespace
     Json ItemsJson(const CustomOutfit& outfit)
     {
         auto items = Json::array();
-        for (const auto& item : outfit.items) items.push_back({{"formId", item.formId}, {"name", item.name}, {"plugin", item.plugin}});
+        for (const auto& item : outfit.items) items.push_back(ItemToJson(item));
         return items;
     }
     std::vector<std::string> CategoriesFor(int id, const std::vector<OutfitCategory>& categories)
@@ -231,8 +232,20 @@ nlohmann::json OutfitTransfer::Import(const std::string& filename)
                 item.formId = id.get<RE::FormID>();
                 item.plugin = itemJson.at("plugin").get<std::string>();
                 item.name = itemJson.at("name").get<std::string>();
+                // A malformed crafted throws and skips this outfit; one that parses empty is no crafted at all.
+                if (itemJson.contains("crafted") && !itemJson["crafted"].is_null()) {
+                    auto crafted = Tailor::Outfits::CraftedFromJson(itemJson["crafted"]);
+                    if (!crafted.Empty()) item.crafted = std::move(crafted);
+                }
                 const auto plugin = Lower(item.plugin);
                 if (InvalidFilenameChars(item.plugin) || !(plugin.ends_with(".esp") || plugin.ends_with(".esm") || plugin.ends_with(".esl"))) throw std::runtime_error("An item has an invalid plugin filename.");
+                // A crafted enchantment's effects name plugins too, held to the same rule.
+                if (item.crafted) {
+                    for (const auto& effect : item.crafted->effects) {
+                        const auto effectPlugin = Lower(effect.plugin);
+                        if (InvalidFilenameChars(effect.plugin) || !(effectPlugin.ends_with(".esp") || effectPlugin.ends_with(".esm") || effectPlugin.ends_with(".esl"))) throw std::runtime_error("An item's enchantment has an invalid plugin filename.");
+                    }
+                }
                 outfit.items.push_back(std::move(item));
             }
             // Files from before outfits had a sex carry none; those outfits are Unisex.

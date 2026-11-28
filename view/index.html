@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="en" data-ml-tooltip="off">
+<head>
+<meta charset="utf-8">
+<title>Tailor</title>
+<link rel="stylesheet" href="css/base.css">
+<link rel="stylesheet" href="css/components.css">
+<link rel="stylesheet" href="css/pages.css">
+<link rel="stylesheet" href="css/condensed.css">
+<script>
+// Page flags. ?shots freezes motion for screenshots; ?audit reports script
+// errors, overflow past the stage and controls a keyboard cannot reach on
+// <html data-*> for the screenshot sweep to read.
+(function () {
+    var q = location.search, html = document.documentElement;
+    if (/[?&]shots\b/.test(q)) html.classList.add('shots');
+    if (!/[?&]audit\b/.test(q)) return;
+    html.dataset.errors = '0';
+    var count = function (e) {
+        html.dataset.errors = String(Number(html.dataset.errors) + 1);
+        if (!html.dataset.errorText) html.dataset.errorText = String((e && (e.message || (e.reason && e.reason.message))) || e.type) + ' @ ' + ((e && e.filename) || '') + ':' + ((e && e.lineno) || '');
+    };
+    window.addEventListener('error', count);
+    window.addEventListener('unhandledrejection', count);
+    // A timer, not requestAnimationFrame: Chrome's --dump-dom never paints, so
+    // frames never come, while virtual time still runs timers.
+    window.addEventListener('load', function () {
+        setTimeout(function () { setTimeout(function () {
+            var app = document.getElementById('app');
+            html.dataset.overflow = app && (app.scrollWidth > app.clientWidth + 1 || app.scrollHeight > app.clientHeight + 1) ? '1' : '0';
+            var bad = 0;
+            document.querySelectorAll('.row, .tab, .page, [data-action], .prompt, .switch, .swatch').forEach(function (el) {
+                var tag = el.tagName;
+                if (tag === 'BUTTON' || tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || (tag === 'A' && el.hasAttribute('href')) || el.hasAttribute('tabindex')) return;
+                bad++;
+            });
+            html.dataset.structure = String(bad);
+            if (window.__tailorMock && window.__tailorMock.log) {
+                var sent = window.__tailorMock.log.filter(function (e) { return e.name === 'tailorPreviewViewport'; }).pop();
+                html.dataset.viewport = sent ? JSON.stringify(sent.payload) : '';
+            }
+            html.dataset.audited = '1';
+        }, 50); }, 50);
+        // The behaviour probes (dev/probe.js) run after the opening sequence has settled.
+        setTimeout(function () {
+            try { html.dataset.probes = JSON.stringify(window.__tailorProbe ? window.__tailorProbe() : {}); }
+            catch (e) { html.dataset.probes = JSON.stringify({ error: String((e && e.message) || e) }); }
+        }, 1500);
+    });
+})();
+</script>
+</head>
+<body>
+<div id="app" class="app" data-page="main">
+    <!-- The game shows through the page. The two data-mock elements stand in for it in a browser. -->
+    <div class="world" data-mock></div>
+    <img class="npc" data-mock alt="" src="data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==">
+    <div class="scrim"></div>
+    <div id="ambient" class="ambient" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+    <header id="strip" class="strip" role="tablist"></header>
+    <section id="work-left" class="work work-left"></section>
+    <div id="stage-clear" class="stage-clear"></div>
+    <section id="work-right" class="work work-right"></section>
+    <footer id="prompts" class="prompts"></footer>
+    <div id="toasts" class="toasts" aria-live="polite"></div>
+    <div id="modal" class="modal" hidden></div>
+</div>
+<script src="strings/en.js"></script>
+<script src="data/hair-presets.js"></script>
+<script src="js/strings.js"></script>
+<script src="js/bridge.js"></script>
+<script src="js/fit.js"></script>
+<script src="js/text.js"></script>
+<script src="js/icons.js"></script>
+<script src="js/ui.js"></script>
+<script src="js/tooltip.js"></script>
+<script src="js/router.js"></script>
+<script src="js/app.js"></script>
+<script src="js/preview.js"></script>
+<script src="js/pages/outfits.js"></script>
+<script src="js/pages/cycle.js"></script>
+<script src="js/pages/library.js"></script>
+<script src="js/pages/create.js"></script>
+<script src="js/pages/categories.js"></script>
+<script src="js/pages/blacklist.js"></script>
+<script src="js/pages/situations.js"></script>
+<script src="js/pages/transfer.js"></script>
+<script src="js/pages/addwigs.js"></script>
+<script src="js/pages/haircolor.js"></script>
+<script src="js/pages/settings.js"></script>
+<script src="js/pad.js"></script>
+<script>
+// Browser preview: dev/mock.js stands in for the plugin. Never shipped.
+(function () {
+    if (!(/[?&]mock\b/.test(location.search) || window.__tailorMock)) return;
+    ['dev/fixture.js', 'dev/fixture-empty.js', 'dev/mock.js'].concat(/[?&]pad\b/.test(location.search) ? ['dev/magelight-gamepad.js'] : []).concat(/[?&]audit\b/.test(location.search) ? ['dev/probe.js'] : []).forEach(function (src) {
+        var s = document.createElement('script'); s.src = src; s.async = false; document.body.appendChild(s);
+    });
+})();
+</script>
+</body>
+</html>

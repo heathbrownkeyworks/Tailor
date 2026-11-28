@@ -26,7 +26,10 @@ namespace Tailor::Persistence
         auto* dataHandler = RE::TESDataHandler::GetSingleton();
         if (!dataHandler) throw std::runtime_error("TESDataHandler unavailable");
         const auto id = dataHandler->LookupFormID(localId, plugin);
-        if ((id >> 24) == 0xFE && localId > 0xFFF) throw std::invalid_argument("invalid light-plugin local FormID");
+        // A 24-bit ID in a plugin the game now loads as light: the plugin was compacted and flagged light since the
+        // row was saved, so the ID is gone from it. Zero, as for a plugin that isn't loaded, keeps the row dormant
+        // (one such row must not turn the file's saves off) and brings it back with the plugin as a regular one.
+        if ((id >> 24) == 0xFE && localId > 0xFFF) return 0;
         return id;  // Zero means an unavailable plugin. Retain its row unchanged.
     }
 }

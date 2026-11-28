@@ -35,7 +35,6 @@ namespace Tailor::Preview
     bool PreviewScene::Begin(RE::Actor* actor)
     {
         _actorRoot.reset(actor ? actor->Get3D(false) : nullptr);
-        _hideWeapons = actor && actor->IsPlayerRef();
         _scene.reset(SceneOf(_actorRoot.get()));
         _stageParent.reset(_actorRoot ? _actorRoot->parent : nullptr);
         _cell = actor ? actor->GetParentCell() : nullptr;
@@ -46,6 +45,7 @@ namespace Tailor::Preview
         RE::NiPointer<RE::NiNode> model;
         RE::BSModelDB::DBTraits::ArgsType args{};
         const auto result = RE::BSModelDB::Demand("Tailor\\Preview\\tailor_brown_plane.nif", model, args);
+        _backdropMissing = result == RE::BSResource::ErrorCode::kNotExist;
         if (result != RE::BSResource::ErrorCode::kNone || !model) {
             logger::warn("Tailor brown backdrop unavailable ({})", static_cast<unsigned>(result));
             return false;
@@ -106,7 +106,13 @@ namespace Tailor::Preview
         if (!node) return;
         if (AncestorOrSelf(_actorRoot.get(), node) || AncestorOrSelf(_stage.get(), node) ||
             netimmerse_cast<RE::NiLight*>(node)) return;
-        if (Protected(node)) {
+        // A flame's emitter node keeps the flag the game gave it. The game drops a hidden emitter
+        // node from the particle system the cell shares and never takes it back, so a candle Tailor
+        // had hidden stayed out until the cell loaded again. The particle system is hidden like
+        // everything else, which keeps the flame out of the preview.
+        if (netimmerse_cast<RE::BSValueNode*>(node)) {
+            // Its children are still visited below.
+        } else if (Protected(node)) {
             _hidden.Release(node);
         } else {
             _hidden.Hide(node);
@@ -191,7 +197,7 @@ namespace Tailor::Preview
             HideBranch(player->Get3D(true));
         }
         KeepActorVisible(_actorRoot.get());
-        if (_hideWeapons) HideWeapons(actor);
+        HideWeapons(actor);
         if (!_logged) {
             logger::info("Tailor live scene isolated: target={:08X}, hidden nodes={}, actor/stage draw nodes={}, hidden weapon nodes={}",
                 actor->GetFormID(), _hidden.Size(), _alwaysDraw.size(), _weapons.Size());
@@ -204,7 +210,7 @@ namespace Tailor::Preview
         // Weapons drawn or sheathed, the quiver and a held torch. Armor, shields included, stays.
         if (const auto biped = actor->GetBiped(false)) {
             for (const auto& part : biped->objects) {
-                if (part.item && part.partClone && HiddenInPlayerPreview(part.item->GetFormType()) &&
+                if (part.item && part.partClone && HiddenInPreview(part.item->GetFormType()) &&
                     AncestorOrSelf(_actorRoot.get(), part.partClone.get())) {
                     _weapons.Hide(part.partClone.get());
                 }
@@ -213,7 +219,7 @@ namespace Tailor::Preview
         // A drawn weapon leaves its scabbard on the body, and Immersive Equipment Displays shows
         // unequipped weapons, quivers and torches with models of its own.
         RE::BSVisit::TraverseScenegraphObjects(_actorRoot.get(), [&](RE::NiAVObject* node) {
-            if (HiddenNodeInPlayerPreview(node->name.c_str())) _weapons.Hide(node);
+            if (HiddenNodeInPreview(node->name.c_str())) _weapons.Hide(node);
             return RE::BSVisit::BSVisitControl::kContinue;
         });
     }
@@ -328,7 +334,7 @@ namespace Tailor::Preview
         // before every tick; CursorMenu must not compete with those updates.
         HideWorldFeeders();
         _hidden.Reassert([&](const RE::NiAVObject* node) { return Protected(node); });
-        // Keep the player's weapons hidden; forget nodes a model rebuild took off the target.
+        // Keep the target's weapons hidden; forget nodes a model rebuild took off the target.
         _weapons.Reassert([&](const RE::NiAVObject* node) { return !AncestorOrSelf(_actorRoot.get(), node); });
         const bool cameraChanged = camera != _lastCamera || approach != _lastApproach;
         if (rebuilt || appearanceChanged || cameraChanged || now >= _nextSweep) {
@@ -361,7 +367,6 @@ namespace Tailor::Preview
         _actorRoot.reset();
         _scene.reset();
         _cell = nullptr;
-        _hideWeapons = false;
         _nextSweep = 0;
     }
 }

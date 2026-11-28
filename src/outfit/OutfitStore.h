@@ -57,8 +57,15 @@ public:
     // Get armors for a specific plugin
     std::vector<ArmorItem> GetArmorForPlugin(const std::string& plugin) const;
 
-    // List plugins that contain armor records (for the dropdown)
-    std::vector<std::string> GetArmorPluginNames() const;
+    // The plugins with at least one named armor record (the records GetArmorForPlugin lists), each with its count, by
+    // name: the Create page's mod list and the blacklist. A plugin whose armor is all unnamed (skins, helper records)
+    // has nothing to offer and is left out.
+    struct ArmorPluginCount
+    {
+        std::string plugin;
+        int         armors = 0;
+    };
+    std::vector<ArmorPluginCount> GetArmorPluginCounts() const;
 
 private:
     friend class OutfitTransfer;

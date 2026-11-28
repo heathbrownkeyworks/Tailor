@@ -115,6 +115,12 @@ public:
     bool ConfirmHairColor(RE::Actor* actor, uint8_t r, uint8_t g, uint8_t b);
     bool ApplyHairColor(RE::Actor* actor, uint8_t r, uint8_t g, uint8_t b);
     bool ResetHairColor(RE::Actor* actor);
+    // The Custom colors wheel's live preview: a tint on the actor's model for as long as the hair editor shows
+    // it, the player's and an NPC's alike. Nothing is saved and no record is written; every retint made
+    // meanwhile resolves the previewed color. EndHairColorPreview puts the saved color, or their own, back.
+    bool PreviewHairColor(RE::Actor* actor, uint8_t r, uint8_t g, uint8_t b);
+    // retint false: only forget the preview (a color is about to be applied, or the world is being replaced).
+    void EndHairColorPreview(bool retint = true);
     void ReApplyHairColor(RE::Actor* actor);
     void DeferHairColor(RE::ActorHandle handle, uint8_t r, uint8_t g, uint8_t b, int32_t delaySecs);
     void ScheduleHairColorDefers(RE::ActorHandle handle, uint8_t r, uint8_t g, uint8_t b,
@@ -167,8 +173,9 @@ private:
     void QueueWigRecovery(RE::Actor* actor, RE::FormID changedArmorId, const char* eventName);
     void RecoverWig(RE::ActorHandle handle, Tailor::Wigs::WigRecoveryPolicy::Request request);
 
-    // Resolve the per-actor hair tint: custom color if set, else the NPC's natural
-    // base-record color. Returns false (no-op) if neither. NiColor float space (8-bit / 128).
+    // Resolve the per-actor hair tint: the color being previewed on them if any, else the custom color
+    // if set, else the NPC's natural base-record color. Returns false (no-op) if none. NiColor float space
+    // (8-bit / 128).
     bool ResolveHairTint(RE::Actor* actor, RE::NiColor& out) const;
 
     RE::ActorHandle _currentTarget;
@@ -196,6 +203,13 @@ private:
     std::unordered_map<RE::FormID, RE::BGSColorForm*> _cachedColorForms;
     std::unordered_map<RE::FormID, uint32_t>           _hairColorGeneration;
     std::unordered_map<RE::FormID, uint32_t>           _hairRetintGeneration;
+    struct HairColorPreview
+    {
+        RE::FormID      actorId = 0;
+        RE::ActorHandle handle;
+        uint8_t         r = 0, g = 0, b = 0;
+    };
+    std::optional<HairColorPreview> _hairColorPreview;
 
     // NFF detection — cached on Initialize()
     bool              _nffLoaded = false;

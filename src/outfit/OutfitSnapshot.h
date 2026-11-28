@@ -1,5 +1,8 @@
 #pragma once
 
+#include "outfit/CraftedPiece.h"
+
+#include <unordered_map>
 #include <vector>
 
 // A temporary situation owns a copy of Tailor's mutable outfit contents.
@@ -13,5 +16,7 @@ struct OutfitSnapshot
     bool defaultHadChange = false;
     bool sleepHadChange = false;
     std::vector<RE::TESForm*> items;
+    // The crafted pieces among items, by the armor's runtime FormID.
+    std::unordered_map<RE::FormID, Tailor::Outfits::CraftedPiece> crafted;
     int outfitId = 0;
 };

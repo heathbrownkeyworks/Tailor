@@ -179,7 +179,29 @@ void SmoothCamCompat::ProcessCameraRequestsLocked()
     }
 
     if (_cameraState == CameraState::Pending) {
-        const auto result = api->RequestCameraControl(SKSE::GetPluginHandle());
+        const auto self = SKSE::GetPluginHandle();
+        auto result = api->RequestCameraControl(self);
+        if (result == SmoothCamAPI::APIResult::AlreadyTaken) {
+            // Another plugin holds SmoothCam's camera: Improved Camera does for as long as it draws its
+            // first-person view, so in first person every open was refused here. SmoothCam already stands
+            // aside for that plugin, and its release checks only the handle it is given, so Tailor takes
+            // the lease over for the preview and hands it back when it closes.
+            const auto owner = api->GetCameraOwner();
+            if (owner != kNoPlugin && owner != self &&
+                api->ReleaseCameraControl(owner) == SmoothCamAPI::APIResult::OK) {
+                result = api->RequestCameraControl(self);
+                if (result == SmoothCamAPI::APIResult::OK) {
+                    _displacedOwner = owner;
+                    logger::info("SmoothCamCompat: camera control taken over from plugin handle {}; it goes back when Tailor closes",
+                        owner);
+                } else {
+                    // SmoothCam refused Tailor the lease it just freed: offer it back to its owner.
+                    const auto back = api->RequestCameraControl(owner);
+                    logger::warn("SmoothCamCompat: camera control could not be taken over from plugin handle {} ({}); handing it back returned {}",
+                        owner, ResultName(result), ResultName(back));
+                }
+            }
+        }
         if (result == SmoothCamAPI::APIResult::OK || result == SmoothCamAPI::APIResult::AlreadyGiven) {
             _cameraState = CameraState::Granted;
             logger::info("SmoothCamCompat: camera control acquired (current={}, required={}, result={})",
@@ -196,6 +218,18 @@ void SmoothCamCompat::ProcessCameraRequestsLocked()
         _cameraState = CameraState::Idle;
         logger::info("SmoothCamCompat: camera control released (current={}, required={}, result={})",
             currentThread, requiredThread, ResultName(result));
+        if (_displacedOwner != kNoPlugin) {
+            if (result == SmoothCamAPI::APIResult::OK) {
+                const auto back = api->RequestCameraControl(_displacedOwner);
+                logger::info("SmoothCamCompat: camera control handed back to plugin handle {} ({})",
+                    _displacedOwner, ResultName(back));
+            } else {
+                // Lost to another plugin meanwhile: that owner keeps it.
+                logger::warn("SmoothCamCompat: the camera lease taken over from plugin handle {} was already gone; nothing handed back",
+                    _displacedOwner);
+            }
+            _displacedOwner = kNoPlugin;
+        }
     } else if (!_releaseWarningLogged) {
         // Keep the outstanding lease tracked until release succeeds or ownership is gone.
         _releaseWarningLogged = true;

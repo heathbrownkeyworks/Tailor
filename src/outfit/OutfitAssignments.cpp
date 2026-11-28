@@ -159,7 +159,8 @@ void OutfitAssignments::Load()
                     dormant["originalDefaultChangeStateKnown"] = sa.originalDefaultChangeStateKnown;
                     dormant["originalSleepChangeStateKnown"] = sa.originalSleepChangeStateKnown;
                     retained.push_back(std::move(dormant));
-                    logger::warn("OutfitAssignments: retaining actor {} because plugin '{}' is unavailable", actorFormStr, actorPlugin);
+                    logger::warn("OutfitAssignments: retaining actor {} because plugin '{}' is not loaded, or is now a light plugin that no longer holds that ID",
+                        actorFormStr, actorPlugin);
                     continue;
                 }
                 if (!parsed.emplace(runtimeId, std::move(sa)).second) throw std::runtime_error("duplicate actor assignment");

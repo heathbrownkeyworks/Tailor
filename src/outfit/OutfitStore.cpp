@@ -1,5 +1,6 @@
 #include "outfit/OutfitStore.h"
 
+#include "outfit/ArmorItemJson.h"
 #include "outfit/OutfitNamePolicy.h"
 #include "persistence/JsonFile.h"
 #include <cstdint>
@@ -88,11 +89,8 @@ void OutfitStore::Load()
                     if (oj.contains("items")) {
                         if (!oj["items"].is_array()) throw std::runtime_error("items is not a list");
                         for (const auto& ij : oj["items"]) {
-                            ArmorItem item;
-                            item.formId = ij.value("formId", static_cast<RE::FormID>(0));
-                            item.plugin = ij.value("plugin", std::string{});
-                            item.name = ij.value("name", std::string{});
-                            outfit.items.push_back(std::move(item));
+                            // A malformed crafted throws, and this outfit does not load, like any other bad row.
+                            outfit.items.push_back(ItemFromJson(ij));
                         }
                     }
                     maxSeen = (std::max)(maxSeen, outfit.id);
@@ -164,11 +162,7 @@ std::string OutfitStore::Serialize(const std::vector<CustomOutfit>& outfits, int
         oj["items"] = nlohmann::json::array();
 
         for (auto& item : outfit.items) {
-            oj["items"].push_back({
-                {"formId", item.formId},
-                {"plugin", item.plugin},
-                {"name", item.name}
-            });
+            oj["items"].push_back(ItemToJson(item));
         }
 
         json["outfits"].push_back(oj);
@@ -481,12 +475,13 @@ std::vector<ArmorItem> OutfitStore::GetArmorForPlugin(const std::string& plugin)
     return result;
 }
 
-std::vector<std::string> OutfitStore::GetArmorPluginNames() const
+std::vector<OutfitStore::ArmorPluginCount> OutfitStore::GetArmorPluginCounts() const
 {
     auto* dataHandler = RE::TESDataHandler::GetSingleton();
     if (!dataHandler) return {};
 
-    std::set<std::string> pluginSet;
+    // Counted as GetArmorForPlugin lists them: named ARMO records only.
+    std::map<std::string, int> counts;
     auto& armors = dataHandler->GetFormArray<RE::TESObjectARMO>();
 
     for (auto* armor : armors) {
@@ -498,8 +493,14 @@ std::vector<std::string> OutfitStore::GetArmorPluginNames() const
         std::string pluginName(file->GetFilename());
         if (kSkipPlugins.contains(pluginName)) continue;
 
-        pluginSet.insert(pluginName);
+        const char* fullName = armor->GetFullName();
+        if (!fullName || fullName[0] == '\0') continue;
+
+        ++counts[pluginName];
     }
 
-    return {pluginSet.begin(), pluginSet.end()};
+    std::vector<ArmorPluginCount> result;
+    result.reserve(counts.size());
+    for (const auto& [plugin, count] : counts) result.push_back({plugin, count});
+    return result;
 }

@@ -1,0 +1,74 @@
+/* The condensed layouts: the classes fit.js puts on #app as the player's
+   interface scale shrinks the stage. compact under 1560 wide, narrow under
+   1200, short under 760 tall, shorter under 600 (design 5). */
+
+/* ── compact: narrower list and card, shorter strip labels ───────────── */
+.app.compact .page { width: 92px; }
+.app.compact .page span { font-size: 13px; }
+.app.compact .page img.art { width: 40px; height: 40px; }
+.app.compact .strip .sep { margin: 0 12px 10px; }
+.app.compact[data-layout="card"] .work-left { width: 440px; }
+.app.compact[data-layout="card"] .work-right { width: 340px; }
+.app.compact[data-layout="card"] .stage-clear { left: 560px; right: 460px; }
+.app.compact .facts > div { font-size: 14px; padding: 9px 0; }
+.app.compact[data-layout="split"] .work-left { width: 560px; }
+.app.compact[data-layout="split"] .work-right { width: 440px; }
+.app.compact[data-layout="split"] .stage-clear { left: 680px; right: 560px; }
+.app.compact[data-layout="wide"] .work-left { width: 820px; }
+.app.compact[data-layout="wide"] .stage-clear { left: 956px; }
+.app.compact[data-layout="wide"] .scrim { background: radial-gradient(ellipse 16% 56% at 86% 56%, transparent 30%, rgba(14, 8, 4, .5) 65%, rgba(14, 8, 4, .82) 100%); }
+
+/* ── narrow: icons only in the strip; the card is the name over its facts ── */
+.app.narrow .ambient { display: none; }   /* no gutters to speak of */
+.app.narrow .page { width: 56px; gap: 0; }
+.app.narrow .page span { display: none; }
+.app.narrow .page img.art { width: 32px; height: 32px; }
+.app.narrow .strip .sep { margin: 0 10px 6px; }
+.app.narrow[data-layout="card"] .work-right { left: 96px; right: 96px; width: auto; top: 136px; bottom: auto; }
+.app.narrow[data-layout="card"] .card { display: grid; grid-template-columns: minmax(0, 1fr); row-gap: 6px; align-items: center; padding: 10px 18px 12px; }
+.app.narrow[data-layout="card"] .nameplate { display: contents; }
+.app.narrow[data-layout="card"] .facts { grid-column: 1; display: flex; flex-wrap: wrap; gap: 4px 22px; margin: 0; }
+.app.narrow[data-layout="card"] .facts > div { padding: 2px 0; border: 0; font-size: 13px; gap: 8px; }
+.app.narrow[data-layout="card"] .card-actions { grid-column: 2; margin: 0; justify-self: end; gap: 6px 18px; }
+.app.narrow[data-layout="card"] .card .sub, .app.narrow[data-layout="card"] .sits, .app.narrow[data-layout="card"] .card-note { display: none; }
+/* The rack's band is no taller than 4.0.3's: Set outfit and Cancel share the jump select's row, which stands 12 px
+   under the position line (the taller head and name of the re-skin take the other 10). */
+.app.narrow[data-layout="card"] .card.rack { grid-template-columns: minmax(0, 1fr) auto; }
+.app.narrow[data-layout="card"] .card.rack > * { grid-column: 1 / -1; }
+.app.narrow[data-layout="card"] .card.rack > .select { grid-column: 1; margin-top: 12px; }
+.app.narrow[data-layout="card"] .card.rack > .rack-actions { grid-column: 2; margin-top: 12px; margin-left: 0; }
+.app.narrow[data-layout="card"] .work-left { top: 236px; width: 440px; }
+.app.narrow[data-layout="card"] .stage-clear { left: 560px; right: 96px; top: 236px; }
+.app.narrow[data-layout="card"] .scrim { background: radial-gradient(ellipse 20% 50% at 74% 62%, transparent 30%, rgba(14, 8, 4, .5) 65%, rgba(14, 8, 4, .82) 100%); }
+.app.narrow[data-layout="wide"] .work-left { width: auto; right: 96px; }
+.app.narrow[data-layout="split"] .work-left { width: calc(50% - 108px); }
+.app.narrow[data-layout="split"] .work-right { width: calc(50% - 108px); }
+.app.narrow[data-layout="wide"] .stage-clear, .app.narrow[data-layout="split"] .stage-clear { left: 50%; right: 50%; }
+.app.narrow[data-layout="wide"] .scrim, .app.narrow[data-layout="split"] .scrim { background: rgba(14, 8, 4, .78); }
+
+/* ── short: the strip and the lists move up ─────────────────────────── */
+.app.short .strip { top: 10px; height: 78px; padding-bottom: 8px; }
+.app.short .page { gap: 4px; padding: 4px 0 2px; }
+.app.short .page img.art { width: 36px; height: 36px; }
+.app.short .strip-bar { bottom: 3px; }   /* one pixel under the tabs, which end 8 px above the strip's foot, as the full strip's bar sits one under its tabs */
+.app.short .work > .eyebrow-line:first-child, .app.short .work-head, .app.short .nameplate { min-height: 36px; }
+.app.short .empty-state .art-empty { width: 160px; height: 160px; }
+.app.short .work { top: 112px; bottom: 92px; }
+.app.short .stage-clear { top: 92px; bottom: 92px; }
+.app.short .prompts { bottom: 24px; }
+.app.short .toasts { bottom: 110px; }
+.app.short .card { min-height: 0; overflow-y: auto; }
+.app.short.narrow[data-layout="card"] .work-right { top: 96px; }
+.app.short.narrow[data-layout="card"] .work-left, .app.short.narrow[data-layout="card"] .stage-clear { top: 192px; }
+
+/* ── shorter: only Wearing among the card's facts ────────────────────── */
+.app.shorter .empty-state .art-empty { display: none; }
+.app.shorter .facts > div:not(:first-child) { display: none; }
+.app.shorter .work-head { min-height: 32px; padding-bottom: 8px; }
+.app.shorter .card { padding-top: 8px; padding-bottom: 8px; }
+.app.narrow .prompts .brand { display: none; }
+/* On a narrow stage the prompt bar tightens, and the target switch, which the card header keeps, leaves it. */
+.app.narrow .prompts { gap: 14px; }
+.app.narrow .prompt .plabel { font-size: 13px; }
+.app.narrow .prompt[data-action="rightTrigger"] { display: none; }
+.app.narrow[data-layout="card"] .card { padding: 8px 10px 10px; }

@@ -38,8 +38,9 @@ void PreferenceStore::Load()
     std::vector<std::string> ignored;
     _preferences = Tailor::ParsePreferences(text.str(), ignored);
     for (const auto& name : ignored) logger::warn("Preferences: '{}' could not be read; it is off", name);
-    logger::info("Preferences: disableFavorite={}, hideWeapons={}, hideHelmets={}",
-        _preferences.disableFavorite, _preferences.hideWeapons, _preferences.hideHelmets);
+    logger::info("Preferences: disableFavorite={}, hideWeapons={}, hideHelmets={}, performanceMode={}, uiScale={}",
+        _preferences.disableFavorite, _preferences.hideWeapons, _preferences.hideHelmets, _preferences.performanceMode,
+        _preferences.uiScale);
 }
 
 Tailor::Preferences PreferenceStore::Get() const
@@ -62,6 +63,19 @@ bool PreferenceStore::Set(std::string_view name, bool on)
     if (!Write(preferences)) return false;
     _preferences = preferences;
     logger::info("Preferences: {} is now {}", name, on ? "on" : "off");
+    return true;
+}
+
+bool PreferenceStore::SetScale(int percent)
+{
+    std::scoped_lock lock(_mutex);
+    auto preferences = _preferences;
+    preferences.uiScale = Tailor::ClampScale(percent);
+    if (preferences.uiScale == _preferences.uiScale) return true;
+    // A scale that could not be saved stays as it was, as the page still shows it.
+    if (!Write(preferences)) return false;
+    _preferences = preferences;
+    logger::info("Preferences: uiScale is now {}", preferences.uiScale);
     return true;
 }
 

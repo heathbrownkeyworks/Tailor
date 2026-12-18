@@ -56,6 +56,18 @@ bool SituationWeapons::IsHidingShield(RE::FormID actorId) const
     return it != _ledgers.end() && it->second.set != Set::None;
 }
 
+std::vector<RE::FormID> SituationWeapons::Actors() const
+{
+    std::scoped_lock lock(_mutex);
+    std::vector<RE::FormID> ids;
+    ids.reserve(_ledgers.size());
+    for (const auto& [actorId, hidden] : _ledgers) {
+        (void)hidden;
+        ids.push_back(actorId);
+    }
+    return ids;
+}
+
 void SituationWeapons::ShowAllExcept(const std::unordered_set<RE::FormID>& updated)
 {
     std::scoped_lock lock(_mutex);

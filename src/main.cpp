@@ -7,6 +7,7 @@
 #include "api/PapyrusApi.h"
 #include "compat/OBodyCompat.h"
 #include "compat/SKEECompat.h"
+#include "compat/SceneCompat.h"
 #include "compat/SmoothCamCompat.h"
 #include "outfit/OutfitAssignments.h"
 #include "outfit/OutfitManager.h"
@@ -76,6 +77,7 @@ static void OnPostLoadGame()
     SKSE::GetTaskInterface()->AddTask([generation]() {
         if (generation != sGameLoadGeneration.load()) return;
         OBodyCompat::GetSingleton().OnPostLoadGame();
+        SceneCompat::GetSingleton().ResetForGameLoad();
         WigManager::GetSingleton().SetRecoveryEnabled(true);
         PowerHandler::GrantTailorPower();
         OutfitManager::GetSingleton().ReApplyAllAssignments();  // outfits first
@@ -95,6 +97,7 @@ static void OnPreLoadGame()
     WigManager::GetSingleton().ClearHeadwearForGameLoad();
     OBodyCompat::GetSingleton().OnPreLoadGame();
     SKEECompat::GetSingleton().ResetForGameLoad();
+    SceneCompat::GetSingleton().ResetForGameLoad();
     CellHandler::InvalidatePendingOutfitTasks();
     SituationHandler::GetSingleton()->ResetForGameLoad();
     OutfitManager::GetSingleton().PrepareForGameLoad();
@@ -109,6 +112,7 @@ static void SKSEMessageHandler(SKSE::MessagingInterface::Message* message)
     case SKSE::MessagingInterface::kPostPostLoad:
         OBodyCompat::GetSingleton().RequestAPI();
         SKEECompat::GetSingleton().RequestAPI();
+        SceneCompat::GetSingleton().RequestAPI();
         SmoothCamCompat::GetSingleton().RequestAPI();
         break;
     case SKSE::MessagingInterface::kDataLoaded:
@@ -134,6 +138,7 @@ static void SKSEMessageHandler(SKSE::MessagingInterface::Message* message)
         TailorUI::GetSingleton().CloseForLifecycle(Tailor::Preview::EndReason::NewGame);
         WigManager::GetSingleton().ClearHeadwearForGameLoad();
         SKEECompat::GetSingleton().ResetForGameLoad();
+        SceneCompat::GetSingleton().ResetForGameLoad();
         CellHandler::InvalidatePendingOutfitTasks();
         SituationHandler::GetSingleton()->ResetForGameLoad();
         OutfitManager::GetSingleton().PrepareForGameLoad();
@@ -141,6 +146,7 @@ static void SKSEMessageHandler(SKSE::MessagingInterface::Message* message)
         // transition first. OBody may remain ready and emit no new callback.
         SKSE::GetTaskInterface()->AddTask([generation]() {
             if (generation != sGameLoadGeneration.load()) return;
+            SceneCompat::GetSingleton().ResetForGameLoad();
             WigManager::GetSingleton().SetRecoveryEnabled(true);
             OBodyCompat::GetSingleton().OnNewGame();
             PowerHandler::GrantTailorPower();

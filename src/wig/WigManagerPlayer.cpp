@@ -1,4 +1,6 @@
 #include "wig/WigManager.h"
+#include "api/ModOverrides.h"
+#include "compat/SceneCompat.h"
 #include "events/SituationHandler.h"
 #include "outfit/OutfitStore.h"
 #include "player/PlayerModel.h"
@@ -237,14 +239,18 @@ void WigManager::QueuePlayerWigRecovery(RE::Actor* player, RE::FormID changedArm
 {
     auto* changed = RE::TESForm::LookupByID<RE::TESObjectARMO>(changedArmorId);
     if (!changed) return;
+    // Judged now, while the menu the player acted in is still open. Only an equip there needs
+    // the library, which costs a lookup per wig.
+    const bool inMenu = InInventoryMenu();
+    if (!inMenu && !ModOverrides::GetSingleton().Contains(player->GetFormID()) &&
+        SceneCompat::GetSingleton().ShouldSuppressAutoDress(player)) {
+        return;
+    }
     std::lock_guard lock(_mutex);
     const auto state = WigAssignments::GetSingleton().GetState(player->GetFormID());
     auto* armor = state ? state->currentWig.Resolve() : nullptr;
     if (!armor) return;
     const bool wigChanged = changedArmorId == armor->GetFormID();
-    // Judged now, while the menu the player acted in is still open. Only an equip there needs
-    // the library, which costs a lookup per wig.
-    const bool inMenu = InInventoryMenu();
     const bool otherLibraryWig = equipped && inMenu && !wigChanged && std::ranges::count(LibraryWigs(), changed) > 0;
     const auto decision = Tailor::Player::DecidePlayerWigEvent(_playerWigLeftOff, equipped, wigChanged, otherLibraryWig, inMenu);
     if (decision.resume) {
@@ -266,12 +272,19 @@ void WigManager::QueuePlayerWigRecovery(RE::Actor* player, RE::FormID changedArm
 
 void WigManager::RecoverPlayerWig(Tailor::Wigs::WigRecoveryPolicy::Request request, bool takenOffInMenu)
 {
+    auto* player = RE::PlayerCharacter::GetSingleton();
+    const bool inScene = player && !takenOffInMenu &&
+        !ModOverrides::GetSingleton().Contains(request.actorId) &&
+        SceneCompat::GetSingleton().ShouldSuppressAutoDress(player);
     std::lock_guard lock(_mutex);
     if (!_wigRecovery.IsCurrent(request)) {
         logger::info("Wig recovery: skipped stale token {} for the player", request.token);
         return;
     }
-    auto* player = RE::PlayerCharacter::GetSingleton();
+    if (inScene) {
+        _wigRecovery.Finish(request);
+        return;
+    }
     const auto state = WigAssignments::GetSingleton().GetState(request.actorId);
     auto* armor = state ? state->currentWig.Resolve() : nullptr;
     const bool sameAssignment = armor && armor->GetFormID() == request.wigFormId;
@@ -328,6 +341,10 @@ void WigManager::ReconcilePlayerWig()
 {
     auto* player = RE::PlayerCharacter::GetSingleton();
     if (!Tailor::Player::CanDress(player)) return;
+    if (!ModOverrides::GetSingleton().Contains(player->GetFormID()) &&
+        SceneCompat::GetSingleton().ShouldSuppressAutoDress(player)) {
+        return;
+    }
     const auto state = WigAssignments::GetSingleton().GetState(player->GetFormID());
     if (!state) return;
     if (auto* armor = state->currentWig.Resolve()) {

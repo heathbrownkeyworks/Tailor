@@ -1,5 +1,7 @@
 #include "wig/WigManager.h"
 #include "DelayedTask.h"
+#include "api/ModOverrides.h"
+#include "compat/SceneCompat.h"
 #include "wig/WigEquipment.h"
 #include "wig/WigInventory.h"
 #include "events/SituationHandler.h"
@@ -145,6 +147,10 @@ void WigManager::QueueWigRecovery(RE::Actor* actor, RE::FormID changedArmorId, c
     // ForceNaked/swimwear removal can refresh equipment without another wig
     // unequip. Any armor qualifies, including armor that does not use hair slots.
     if (!RE::TESForm::LookupByID<RE::TESObjectARMO>(changedArmorId)) return;
+    if (!ModOverrides::GetSingleton().Contains(actor->GetFormID()) &&
+        SceneCompat::GetSingleton().ShouldSuppressAutoDress(actor)) {
+        return;
+    }
 
     std::lock_guard lock(_mutex);
     const auto state = WigAssignments::GetSingleton().GetState(actor->GetFormID());
@@ -168,14 +174,22 @@ void WigManager::QueueWigRecovery(RE::Actor* actor, RE::FormID changedArmorId, c
 
 void WigManager::RecoverWig(RE::ActorHandle handle, Tailor::Wigs::WigRecoveryPolicy::Request request)
 {
+    const auto ref = handle.get();
+    auto* actor = ref.get();
+    const bool inScene = actor &&
+        !ModOverrides::GetSingleton().Contains(request.actorId) &&
+        SceneCompat::GetSingleton().ShouldSuppressAutoDress(actor);
+
     std::lock_guard lock(_mutex);
     if (!_wigRecovery.IsCurrent(request)) {
         logger::info("Wig recovery: skipped stale token {} on {:08X}", request.token, request.actorId);
         return;
     }
+    if (inScene) {
+        _wigRecovery.Finish(request);
+        return;
+    }
 
-    const auto ref = handle.get();
-    auto* actor = ref.get();
     auto& assignments = WigAssignments::GetSingleton();
     const auto state = assignments.GetState(request.actorId);
     auto* armor = state ? state->currentWig.Resolve() : nullptr;

@@ -2,6 +2,7 @@
 #include "DelayedTask.h"
 #include "api/ModOverrides.h"
 #include "compat/SKEECompat.h"
+#include "compat/SceneCompat.h"
 #include "outfit/ArmorEquipmentStatus.h"
 #include "events/SituationHandler.h"
 #include "events/SituationHelmets.h"
@@ -371,7 +372,10 @@ void OutfitManager::ReconcilePlayerAfterLoad()
 {
     // A load can come before the player's 3D is ready: the poll then runs the load's reconcile,
     // outfit and wig, once the player can be dressed.
-    if (!Tailor::Player::CanDress(RE::PlayerCharacter::GetSingleton())) {
+    auto* player = RE::PlayerCharacter::GetSingleton();
+    if (!Tailor::Player::CanDress(player) ||
+        (!ModOverrides::GetSingleton().Contains(player->GetFormID()) &&
+         SceneCompat::GetSingleton().ShouldSuppressAutoDress(player))) {
         SituationHandler::GetSingleton()->ReconcilePlayerWhenDressable();
         return;
     }
@@ -435,6 +439,10 @@ void OutfitManager::QueuePlayerEquipmentAudit(RE::Actor* player, const std::vect
                 auto* player = RE::PlayerCharacter::GetSingleton();
                 if (!player || !player->Is3DLoaded() || player->IsDead()) return;
                 if (WigManager::GetSingleton().IsWigScreen(player)) return;  // intentionally displaced equipment
+                if (!ModOverrides::GetSingleton().Contains(actorId) &&
+                    SceneCompat::GetSingleton().ShouldSuppressAutoDress(player)) {
+                    return;
+                }
                 // Helmets Hide Helmets has off are off on purpose.
                 const auto helmetsOff = SituationHelmets::GetSingleton().TakenPieces(player);
                 std::vector<std::string> notShown, stayedOn;

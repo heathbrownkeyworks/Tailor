@@ -2,6 +2,7 @@
 #include "DelayedTask.h"
 #include "api/ModOverrides.h"
 #include "api/SituationRules.h"
+#include "compat/SceneCompat.h"
 #include "events/DressAuditPolicy.h"
 #include "events/SituationHandler.h"
 #include "outfit/Children.h"
@@ -27,6 +28,7 @@ namespace
     // can give up before the actor's 3D has a chance to finish loading.
     constexpr int32_t kOutfitMaxRetries  = 200;
     constexpr int32_t kOutfitRetryDelayMs = 100;
+    constexpr int32_t kSceneRetryDelayMs = 500;
 
     // Stagger outfit re-equips to avoid overwhelming SKEE's body morph pipeline.
     // Without this, all followers entering a cell get SetDefaultOutfit in the same
@@ -232,6 +234,12 @@ namespace
                 return;
             }
 
+            if (!actor->IsDead() && !ModOverrides::GetSingleton().Contains(actor->GetFormID()) &&
+                SceneCompat::GetSingleton().ShouldSuppressAutoDress(actor)) {
+                DeferOutfitReEquip(actorHandle, attempt, kSceneRetryDelayMs, generation, waitForPostLoadSettle);
+                return;
+            }
+
             if (!DoOutfitReEquip(actor, attempt)) {
                 if (attempt < kOutfitMaxRetries) {
                     DeferOutfitReEquip(
@@ -326,12 +334,15 @@ namespace
             }
 
             if (HasPendingOutfitTask(actorHandle)) {
+                const bool inScene = !actor->IsDead() &&
+                    !ModOverrides::GetSingleton().Contains(actor->GetFormID()) &&
+                    SceneCompat::GetSingleton().ShouldSuppressAutoDress(actor);
                 DeferWigReEquip(
                     actorHandle,
                     attempt,
                     nffDelayed,
                     generation,
-                    kWigInitialDelayMs,
+                    inScene ? kSceneRetryDelayMs : kWigInitialDelayMs,
                     waitForPostLoadSettle);
                 return;
             }
@@ -350,6 +361,12 @@ namespace
                         actor->GetDisplayFullName(), attempt);
                     FinishWigTask(actorHandle);
                 }
+                return;
+            }
+
+            if (!actor->IsDead() && !ModOverrides::GetSingleton().Contains(actor->GetFormID()) &&
+                SceneCompat::GetSingleton().ShouldSuppressAutoDress(actor)) {
+                DeferWigReEquip(actorHandle, attempt, nffDelayed, generation, kSceneRetryDelayMs, waitForPostLoadSettle);
                 return;
             }
 

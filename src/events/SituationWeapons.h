@@ -5,6 +5,7 @@
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 // Weapons, shields, quivers and torches hidden while their owner's Sleep or Swimming look is on, and
 // with Hide Weapons all but the torch outside Adventuring and combat; for the player and NPCs alike.
@@ -22,6 +23,7 @@ public:
     // was hidden on them. A change of set shows the old set's models before hiding the new one.
     void Update(RE::Actor* actor, Set set);
     [[nodiscard]] bool IsHidingShield(RE::FormID actorId) const;
+    [[nodiscard]] std::vector<RE::FormID> Actors() const;
     // A preview starting on this actor shows their real look, weapons included.
     void Show(RE::FormID actorId);
     // Anyone not just updated (unloaded, dead, or no longer with situations) gets their weapons back.

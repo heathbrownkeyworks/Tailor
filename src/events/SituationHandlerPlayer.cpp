@@ -1,5 +1,6 @@
 #include "events/SituationHandler.h"
 #include "api/ModOverrides.h"
+#include "compat/SceneCompat.h"
 #include "events/WarmWeather.h"
 #include "outfit/OutfitManager.h"
 #include "outfit/OutfitStore.h"
@@ -89,6 +90,11 @@ void SituationHandler::ApplyPlayerSituation(RE::Actor* player, PlayerTrigger tri
     // Automatic changes wait for Tailor to close, and nothing replaces an open preview.
     if ((automatic && TailorUI::GetSingleton().IsOpen()) || wardrobe.IsPreviewing()) {
         DeferPlayerSituation(trigger, "Tailor or a preview is open");
+        return;
+    }
+    if (automatic && !ModOverrides::GetSingleton().Contains(player->GetFormID()) &&
+        SceneCompat::GetSingleton().ShouldSuppressAutoDress(player)) {
+        DeferPlayerSituation(trigger, "the player is in an active scene");
         return;
     }
     const auto rule = Tailor::Player::DecidePlayerRule(Tailor::Player::CanDress(player),
@@ -271,7 +277,9 @@ void SituationHandler::PollPlayer()
         return;
     }
     // A load that came before the player could be dressed: its reconcile runs now, outfit then wig.
-    if (_player.reconcileAfterLoad && Tailor::Player::CanDress(player)) {
+    if (_player.reconcileAfterLoad && Tailor::Player::CanDress(player) &&
+        (ModOverrides::GetSingleton().Contains(player->GetFormID()) ||
+         !SceneCompat::GetSingleton().ShouldSuppressAutoDress(player))) {
         _player.reconcileAfterLoad = false;
         logger::info("Situations: the player can be dressed now; finishing the load's reconcile");
         OutfitManager::GetSingleton().ReconcilePlayer();
@@ -285,7 +293,9 @@ void SituationHandler::PollPlayer()
     if (_player.beast.transformed || !PlayerHasSituations()) return;
     // Noted on every poll while the player wears their own gear; beast form stops the poll above,
     // which freezes the note at what they wore before the transformation.
-    Tailor::Player::PlayerWardrobe::GetSingleton().NoteOwnGear(player);
+    if (!SceneCompat::GetSingleton().ShouldSuppressAutoDress(player)) {
+        Tailor::Player::PlayerWardrobe::GetSingleton().NoteOwnGear(player);
+    }
     const bool swimming = IsPlayerInWater(player);
     // Outdoors in cold weather or a snowy region: Warm starts or ends.
     const bool cold = Tailor::Situations::IsColdOutdoors(player);

@@ -18,6 +18,7 @@
 #include "DelayedTask.h"
 #include "compat/OBodyCompat.h"
 #include "compat/SKEECompat.h"
+#include "compat/SceneCompat.h"
 #include "wig/WigManager.h"
 #include "preview/TailorPreviewSession.h"
 #include "player/PlayerIds.h"
@@ -405,6 +406,10 @@ void OutfitManager::QueueEquipmentAudit(RE::Actor* actor, RE::BGSOutfit* outfit)
                 auto* npc = target->GetActorBase();
                 if (!npc || !npc->defaultOutfit || npc->defaultOutfit->GetFormID() != outfitId) return;
                 if (WigManager::GetSingleton().IsWigScreen(target)) return; // intentionally displaced equipment
+                if (!ModOverrides::GetSingleton().Contains(actorId) &&
+                    SceneCompat::GetSingleton().ShouldSuppressAutoDress(target)) {
+                    return;
+                }
                 // Helmets Hide Helmets has off are off on purpose.
                 const auto helmetsOff = SituationHelmets::GetSingleton().TakenPieces(target);
                 std::size_t incomplete = 0;

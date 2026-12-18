@@ -4,6 +4,7 @@
 #include "api/ModApiPolicy.h"
 #include "api/ModOverrides.h"
 #include "api/SituationRules.h"
+#include "compat/SceneCompat.h"
 #include "events/DressAuditPolicy.h"
 #include "events/HideSettingsPolicy.h"
 #include "events/LocationSituationPolicy.h"
@@ -458,6 +459,11 @@ void SituationHandler::ApplyForSituation(RE::Actor* actor)
     }
 
     if (actor->IsPlayerRef() || actor->IsDead() || !actor->Is3DLoaded()) return;
+    // Defer scene actors to the poll so suppressed changes replay once the scene ends.
+    if (!overridden && SceneCompat::GetSingleton().ShouldSuppressAutoDress(actor)) {
+        _pendingDressRetries[actorId] = actor->GetHandle();
+        return;
+    }
     const bool inCombat = actor->IsInCombat();
     const int adventuringId = inCombat
         ? ResolveSituationSlot(actorId, OutfitSituation::Adventuring) : 0;
@@ -1029,12 +1035,24 @@ void SituationHandler::PollSleepStates()
     // The player first: dressed at once, by rules of their own.
     PollPlayer();
 
+    // People a mod's situation rules dress: scan first so faction matches are current before retries drain.
+    ScanFactionRules();
+
+    std::unordered_set<RE::FormID> replayedRetries;
+    std::unordered_set<RE::FormID> restoredOverrides;
     if (!_pendingDressRetries.empty()) {
         auto retries = std::move(_pendingDressRetries);
         _pendingDressRetries.clear();
         for (const auto& [id, handle] : retries) {
             if (const auto ref = handle.get(); ref && ref->Is3DLoaded() && !ref->IsPlayerRef() && !ref->IsDead()) {
+                const bool hadOverride = _swimmingOverrides.contains(id) || _adventuringOverrides.contains(id);
                 ApplyForSituation(ref.get());
+                if (!_pendingDressRetries.contains(id)) {
+                    replayedRetries.insert(id);
+                    if (hadOverride && !_swimmingOverrides.contains(id) && !_adventuringOverrides.contains(id)) {
+                        restoredOverrides.insert(id);
+                    }
+                }
             }
         }
     }
@@ -1053,7 +1071,6 @@ void SituationHandler::PollSleepStates()
     // People a mod's override dresses, managed or not: their fights must be seen.
     for (const auto id : ModOverrides::GetSingleton().Actors()) actorIds.insert(id);
     // People a mod's situation rules dress: per-NPC rules, and the NPCs the faction scan matched.
-    ScanFactionRules();
     for (const auto id : SituationRules::GetSingleton().RuleActors()) actorIds.insert(id);
     actorIds.insert(_factionMatched.begin(), _factionMatched.end());
     // And people Tailor still owes their own outfit (the rules' dressed mark, saved with the game): when they load,
@@ -1091,6 +1108,11 @@ void SituationHandler::PollSleepStates()
             _observedColdStates.erase(id);
             continue;
         }
+        // Skip polling transitions during a scene so changes are picked up once it ends.
+        if (!ModOverrides::GetSingleton().Contains(id) &&
+            SceneCompat::GetSingleton().ShouldSuppressAutoDress(actor)) {
+            continue;
+        }
         const bool inCombat = actor->IsInCombat();
         auto [combatIt, combatInserted] = _observedCombatStates.try_emplace(id, inCombat);
         const bool combatChanged = combatInserted || combatIt->second != inCombat;
@@ -1104,15 +1126,16 @@ void SituationHandler::PollSleepStates()
         waterIt->second = inWater;
         auto [it, inserted] = _observedSleepStates.try_emplace(id, sleeping);
         const bool wasSleeping = inserted ? GetCachedSituation(id) == OutfitSituation::Sleep : it->second;
-        it->second = sleeping;
+        if (!restoredOverrides.contains(id)) it->second = sleeping;
         // Outdoors in the cold, held while a swim or a fight lasts (Tailor::Situations::ObserveCold).
         const bool cold = Tailor::Situations::IsColdOutdoors(actor);
         const auto seenCold = _observedColdStates.find(id);
         const auto coldSeen = Tailor::Situations::ObserveCold(
             seenCold != _observedColdStates.end() ? std::optional{seenCold->second} : std::nullopt,
             GetCachedSituation(id) == OutfitSituation::Warm, cold,
-            _swimmingOverrides.contains(id) || _adventuringOverrides.contains(id));
+            _swimmingOverrides.contains(id) || _adventuringOverrides.contains(id) || restoredOverrides.contains(id));
         if (coldSeen.record) _observedColdStates[id] = cold;
+        if (replayedRetries.contains(id)) continue;
         if (combatInserted && !_swimmingOverrides.contains(id) && !_adventuringOverrides.contains(id)) {
             // The poll's first look at them since they loaded: a dress made as an actor loads in can be undone by
             // the engine's own equipment pass (nine of nine pieces unworn a second later in the 2026-11-06 log),
@@ -1478,6 +1501,8 @@ RE::BSEventNotifyControl SituationHandler::ProcessEvent(
 void SituationHandler::UpdateSituationWeapons(const std::unordered_set<RE::FormID>& actorIds)
 {
     auto& weapons = SituationWeapons::GetSingleton();
+    auto& modOverrides = ModOverrides::GetSingleton();
+    auto& sceneCompat = SceneCompat::GetSingleton();
     const bool hideWeapons = PreferenceStore::GetSingleton().Get().hideWeapons;
     std::unordered_set<RE::FormID> updated;
     const auto update = [&](RE::Actor* actor, bool lookOn) {
@@ -1491,12 +1516,28 @@ void SituationHandler::UpdateSituationWeapons(const std::unordered_set<RE::FormI
         updated.insert(actor->GetFormID());
     };
     if (auto* player = RE::PlayerCharacter::GetSingleton(); player && player->Is3DLoaded() && !player->IsDead()) {
-        update(player, PlayerWeaponsLookOn());
+        if (!modOverrides.Contains(player->GetFormID()) && sceneCompat.ShouldSuppressAutoDress(player)) {
+            updated.insert(player->GetFormID());
+        } else {
+            update(player, PlayerWeaponsLookOn());
+        }
     }
     for (const auto id : actorIds) {
         auto* actor = RE::TESForm::LookupByID<RE::Actor>(id);
         if (!actor || !actor->Is3DLoaded() || actor->IsPlayerRef() || actor->IsDead()) continue;
+        if (!modOverrides.Contains(id) && sceneCompat.ShouldSuppressAutoDress(actor)) {
+            updated.insert(id);
+            continue;
+        }
         update(actor, NpcWeaponsLookOn(id));
+    }
+    for (const auto id : weapons.Actors()) {
+        if (updated.contains(id)) continue;
+        auto* actor = RE::TESForm::LookupByID<RE::Actor>(id);
+        if (!actor || !actor->Is3DLoaded() || actor->IsDead()) continue;
+        if (!modOverrides.Contains(id) && sceneCompat.ShouldSuppressAutoDress(actor)) {
+            updated.insert(id);
+        }
     }
     weapons.ShowAllExcept(updated);
 }
@@ -1517,6 +1558,8 @@ OutfitSituation SituationHandler::HidePlace(RE::Actor* actor) const
 void SituationHandler::UpdateSituationHelmets(const std::unordered_set<RE::FormID>& actorIds)
 {
     auto& helmets = SituationHelmets::GetSingleton();
+    auto& modOverrides = ModOverrides::GetSingleton();
+    auto& sceneCompat = SceneCompat::GetSingleton();
     const bool hideHelmets = PreferenceStore::GetSingleton().Get().hideHelmets;
     // The look a helmet comes off and goes back with: the outfit worn now, for the player their own gear as 0.
     const auto look = [this](RE::Actor* actor) {
@@ -1530,13 +1573,20 @@ void SituationHandler::UpdateSituationHelmets(const std::unordered_set<RE::FormI
         updated.insert(actor->GetFormID());
     };
     // The player only while Tailor may dress them: loaded, alive and not in beast form.
-    if (auto* player = RE::PlayerCharacter::GetSingleton(); Tailor::Player::CanDress(player)) update(player);
+    if (auto* player = RE::PlayerCharacter::GetSingleton(); Tailor::Player::CanDress(player)) {
+        if (!modOverrides.Contains(player->GetFormID()) && sceneCompat.ShouldSuppressAutoDress(player)) {
+            updated.insert(player->GetFormID());
+        } else {
+            update(player);
+        }
+    }
     for (const auto id : actorIds) {
         auto* actor = RE::TESForm::LookupByID<RE::Actor>(id);
         if (!actor || !actor->Is3DLoaded() || actor->IsPlayerRef() || actor->IsDead()) continue;
         // Wait for the initial post-load/arrival evaluation before touching helmets, or a loaded HELM entry
         // would be forgotten/flickered while HidePlace defaults to Adventuring and look is still 0.
-        if (!_currentSituations.contains(id)) {
+        if (!_currentSituations.contains(id) ||
+            (!modOverrides.Contains(id) && sceneCompat.ShouldSuppressAutoDress(actor))) {
             updated.insert(id);
             continue;
         }
@@ -1554,6 +1604,7 @@ void SituationHandler::UpdateSituationHelmets(const std::unordered_set<RE::FormI
         }
         if (!actor->Is3DLoaded()) continue;
         if (actor->IsPlayerRef() && !Tailor::Player::CanDress(actor)) continue;
+        if (!modOverrides.Contains(id) && sceneCompat.ShouldSuppressAutoDress(actor)) continue;
         helmets.Update(actor, false, look(actor));
     }
 }

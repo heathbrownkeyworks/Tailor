@@ -7,6 +7,7 @@
 #include "TailorAPI.h"
 #include "api/ModApi.h"
 #include "api/SituationRules.h"
+#include "compat/SceneCompat.h"
 
 #include "events/PowerHandler.h"
 #include "events/SituationHandler.h"
@@ -2090,6 +2091,15 @@ void TailorUI::Open()
         logger::warn("TailorUI: cannot open the menu without Magelight UI 1.6 or newer");
         return;
     }
+    // Do not open Tailor while the player or crosshair target is in a scene or redressing.
+    auto& sceneCompat = SceneCompat::GetSingleton();
+    if (sceneCompat.ShouldSuppressAutoDress(RE::PlayerCharacter::GetSingleton())) {
+        return;
+    }
+    if (sceneCompat.CrosshairTargetShouldSuppressAutoDress()) {
+        logger::info("TailorUI: not opening on an actor in an active scene");
+        return;
+    }
     // Tailor never handles children: with one under the crosshair it doesn't open, rather than open on the player.
     if (Tailor::Children::CrosshairIsChild()) {
         RE::SendHUDMessage::ShowHUDMessage(Tailor::Children::kRefusalMessage);
@@ -2111,6 +2121,13 @@ void TailorUI::OnHostShown()
     }
     logger::info("TailorUI: opening menu");
 
+    auto& sceneCompat = SceneCompat::GetSingleton();
+    if (sceneCompat.ShouldSuppressAutoDress(RE::PlayerCharacter::GetSingleton()) ||
+        sceneCompat.CrosshairTargetShouldSuppressAutoDress()) {
+        logger::info("TailorUI: closing; player or target is in an active scene");
+        Tailor::Magelight::MagelightHost::GetSingleton().RequestClose();
+        return;
+    }
     auto& outfitMgr = OutfitManager::GetSingleton();
     // The crosshair moved to a child since Open: close instead of opening on the player.
     if (Tailor::Children::CrosshairIsChild()) {

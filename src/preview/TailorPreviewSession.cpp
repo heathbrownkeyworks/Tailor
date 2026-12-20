@@ -14,7 +14,7 @@ namespace Tailor::Preview
 {
     namespace
     {
-        constexpr float kStageFOV = 55.0f;
+        constexpr float kStageFOV = 65.0f;
         constexpr const char* kCameraWaitMessage =
             "The live preview is waiting for the camera to return to first or third person.";
         constexpr const char* kSmoothCamMessage =
@@ -168,10 +168,12 @@ namespace Tailor::Preview
             FreeCameraBeginHook::func = freeCamera.write_vfunc(0x1, FreeCameraBeginHook::thunk);
             // The frame update itself runs from the main-update hook, with or without SmoothCam.
             if (!InstallSmoothCamCameraHook()) logger::warn("Tailor live actor preview: no main-update hook; the frame update stays on the Cursor Menu's thread");
+            PreviewScene::InstallHooks();
         });
     }
     void TailorPreviewSession::OnMainUpdate()
     {
+        PreviewScene::RecordMainThread();
         mainUpdateRuns.store(true);
         if (!tickRequested.exchange(false)) return;
         auto& session = GetSingleton();
@@ -332,6 +334,7 @@ namespace Tailor::Preview
         if (!_policy.IsActive() || !_policy.Accepts(generation) || _closeQueued) return;
         auto& ui = TailorUI::GetSingleton();
         if (!ui.IsOpen() || !ui.HasFocus()) {
+            _scene.ReleaseCullingBypass();
             QueueClose(generation, ui.IsOpen() ? EndReason::FocusLost : EndReason::UserClose);
             return;
         }
@@ -346,6 +349,7 @@ namespace Tailor::Preview
             QueueStop(generation, reason, message);
         };
         if (!actor || actor->IsDead() || actor->IsDisabled()) {
+            _scene.ReleaseCullingBypass();
             close(EndReason::TargetLost);
             return;
         }
@@ -361,6 +365,7 @@ namespace Tailor::Preview
         if (actor->IsPlayerRef() && _framingValid && NeedsRecenter(_framedFeet, actor->GetPosition())) _framingValid = false;
         auto* root = actor->Get3D(false);
         if (!root) {
+            _scene.ReleaseCullingBypass();
             if (!_missing3DSince) _missing3DSince = now;
             if (now - _missing3DSince > 3000) {
                 close(EndReason::TargetLost);
@@ -433,6 +438,7 @@ namespace Tailor::Preview
             (!_framingValid && !CalculateFraming(actor)) || !ApplyCamera() ||
             !_scene.Tick(actor, _stagedTranslation, _cameraApproach, _framingCenter,
                 _framingDistance, kStageFOV, now, changed || rebuilt)) {
+            _scene.ReleaseCullingBypass();
             logger::warn("Tailor preview lost its camera: {}", DescribeCameraState(camera));
             stop(EndReason::CameraChanged, kCameraLostMessage);
             return;

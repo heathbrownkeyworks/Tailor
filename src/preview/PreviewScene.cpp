@@ -1,8 +1,11 @@
 #include "preview/PreviewScene.h"
 #include "preview/PreviewSessionPolicy.h"
 
+#include <Windows.h>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <mutex>
 
 // Live-world isolation informed by Menu Studio's Declutter/StudioRig code:
 // https://github.com/maartenharms/menu-studio/tree/8b64be319916223f7bc42700a48ec01ce190b9aa
@@ -30,10 +33,174 @@ namespace Tailor::Preview
             update.flags.set(RE::NiUpdateData::Flag::kDirty, RE::NiUpdateData::Flag::kDisableCollision);
             node->Update(update);
         }
+
+        std::atomic<const RE::ShadowSceneNode*> activePreviewScene{nullptr};
+        std::atomic<std::uint32_t> mainThreadId{0};
+        std::atomic<std::uint64_t> onVisibleMainHits{0};
+        std::atomic<std::uint64_t> onVisibleWorkerHits{0};
+        std::atomic<std::uint64_t> onVisibleCameraSkips{0};
+
+        // Bypass roombound, portal and occlusion culling on the main camera pass while
+        // the isolated preview is active so orbiting behind interior walls cannot hide the target.
+        struct ShadowSceneOnVisibleHook
+        {
+            static void thunk(RE::ShadowSceneNode* scene, RE::NiCullingProcess& process, std::int32_t alphaGroupIndex)
+            {
+                const auto* active = activePreviewScene.load(std::memory_order_acquire);
+                if (!active || scene != active) {
+                    func(scene, process, alphaGroupIndex);
+                    return;
+                }
+
+                auto* worldCamera = RE::Main::WorldRootCamera();
+                if (!worldCamera || process.camera != worldCamera) {
+                    onVisibleCameraSkips.fetch_add(1, std::memory_order_relaxed);
+                    func(scene, process, alphaGroupIndex);
+                    return;
+                }
+
+                thread_local bool inPreviewCull = false;
+                if (inPreviewCull) {
+                    func(scene, process, alphaGroupIndex);
+                    return;
+                }
+
+                auto* culling = netimmerse_cast<RE::BSCullingProcess*>(&process);
+                if (!culling) {
+                    func(scene, process, alphaGroupIndex);
+                    return;
+                }
+
+                const auto savedCullMode = culling->cullMode.get();
+                if (savedCullMode == RE::BSCullingProcess::BSCPCullingType::kAllFail ||
+                    savedCullMode == RE::BSCullingProcess::BSCPCullingType::kAllPass) {
+                    func(scene, process, alphaGroupIndex);
+                    return;
+                }
+
+                if (GetCurrentThreadId() == mainThreadId.load(std::memory_order_relaxed)) {
+                    onVisibleMainHits.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    onVisibleWorkerHits.fetch_add(1, std::memory_order_relaxed);
+                }
+
+                struct PreviewCullScope
+                {
+                    bool& reentrancy;
+                    RE::BSCullingProcess* culling;
+                    RE::BSCullingProcess::BSCPCullingType savedMode;
+
+                    PreviewCullScope(bool& flag, RE::BSCullingProcess* targetCulling,
+                        RE::BSCullingProcess::BSCPCullingType previousMode) noexcept
+                        : reentrancy(flag), culling(targetCulling), savedMode(previousMode)
+                    {
+                        reentrancy = true;
+                        culling->cullMode = RE::BSCullingProcess::BSCPCullingType::kAllPass;
+                    }
+
+                    ~PreviewCullScope() noexcept
+                    {
+                        culling->cullMode = savedMode;
+                        reentrancy = false;
+                    }
+                } scope{inPreviewCull, culling, savedCullMode};
+
+                func(scene, process, alphaGroupIndex);
+            }
+
+            static inline REL::Relocation<decltype(thunk)> func;
+        };
+    }
+
+    PreviewScene::~PreviewScene() noexcept
+    {
+        activePreviewScene.store(nullptr, std::memory_order_release);
+    }
+
+    void PreviewScene::InstallHooks()
+    {
+        static std::once_flag installed;
+        std::call_once(installed, []() {
+            if (REL::Module::IsVR()) return;
+            mainThreadId.store(GetCurrentThreadId(), std::memory_order_relaxed);
+            REL::Relocation<std::uintptr_t> table{RE::VTABLE_ShadowSceneNode[0]};
+            ShadowSceneOnVisibleHook::func = table.write_vfunc(0x34, ShadowSceneOnVisibleHook::thunk);
+            logger::info("Tailor preview culling hook installed");
+        });
+    }
+
+    void PreviewScene::RecordMainThread() noexcept
+    {
+        mainThreadId.store(GetCurrentThreadId(), std::memory_order_relaxed);
+    }
+
+    void PreviewScene::EngageCullingBypass()
+    {
+        if (_cullingBypassEngaged || !_scene ||
+            GetCurrentThreadId() != mainThreadId.load(std::memory_order_relaxed)) return;
+
+        static constexpr std::array<const char*, 3> kSettingNames{
+            "bEnableBoundingVolumeOcclusion:General",
+            "bUseMultibounds:General",
+            "bPreCullActors:General"
+        };
+        if (auto* ini = RE::INISettingCollection::GetSingleton()) {
+            for (std::size_t i = 0; i < kSettingNames.size(); ++i) {
+                if (auto* setting = ini->GetSetting(kSettingNames[i]);
+                    setting && setting->GetType() == RE::Setting::Type::kBool && setting->data.b) {
+                    _cullingSettings[i] = setting;
+                    setting->data.b = false;
+                }
+            }
+        }
+        std::uint32_t roomCount = 0;
+        std::uint32_t occluderCount = 0;
+        if (auto* graph = _scene->GetRuntimeData().portalGraph) {
+            roomCount = graph->rooms.size();
+            occluderCount = graph->occlusionShapes.size();
+        }
+        onVisibleMainHits.store(0, std::memory_order_relaxed);
+        onVisibleWorkerHits.store(0, std::memory_order_relaxed);
+        onVisibleCameraSkips.store(0, std::memory_order_relaxed);
+        activePreviewScene.store(_scene.get(), std::memory_order_release);
+        _cullingBypassEngaged = true;
+
+        try {
+            logger::info("Tailor preview culling bypass engaged: occlusion={}, multibounds={}, preCullActors={}, rooms={}, occluders={}",
+                _cullingSettings[0] != nullptr, _cullingSettings[1] != nullptr, _cullingSettings[2] != nullptr,
+                roomCount, occluderCount);
+        } catch (...) {
+        }
+    }
+
+    void PreviewScene::ReleaseCullingBypass() noexcept
+    {
+        const bool wasEngaged = _cullingBypassEngaged;
+        _cullingBypassEngaged = false;
+        activePreviewScene.store(nullptr, std::memory_order_release);
+        for (auto*& setting : _cullingSettings) {
+            if (setting) {
+                if (!setting->data.b) {
+                    setting->data.b = true;
+                }
+                setting = nullptr;
+            }
+        }
+        if (wasEngaged) {
+            try {
+                logger::info("Tailor preview culling bypass released: onVisible main={}, worker={}, cameraSkip={}",
+                    onVisibleMainHits.load(std::memory_order_relaxed),
+                    onVisibleWorkerHits.load(std::memory_order_relaxed),
+                    onVisibleCameraSkips.load(std::memory_order_relaxed));
+            } catch (...) {
+            }
+        }
     }
 
     bool PreviewScene::Begin(RE::Actor* actor)
     {
+        ReleaseCullingBypass();
+        _backdropMissing = false;
         _actorRoot.reset(actor ? actor->Get3D(false) : nullptr);
         _scene.reset(SceneOf(_actorRoot.get()));
         _stageParent.reset(_actorRoot ? _actorRoot->parent : nullptr);
@@ -159,7 +326,8 @@ namespace Tailor::Preview
         // or stage, rather than retaining every previewed mesh until close.
         const auto released = std::erase_if(_alwaysDraw, [&](const auto& entry) {
             auto* node = entry.first;
-            if (AncestorOrSelf(_actorRoot.get(), node) || AncestorOrSelf(_stage.get(), node)) return false;
+            if (AncestorOrSelf(_actorRoot.get(), node) || AncestorOrSelf(_stage.get(), node) ||
+                _protectedAncestors.contains(node)) return false;
             node->GetFlags().reset(RE::NiAVObject::Flag::kAlwaysDraw);
             return true;
         });
@@ -180,6 +348,7 @@ namespace Tailor::Preview
         // points into rendering; a sweep of placed references cannot reach them.
         if (auto* graph = _scene->GetRuntimeData().portalGraph) {
             HideBranch(graph->portalSharedNode.get());
+            for (auto& child : graph->alwaysRenderChildren) HideBranch(child.get());
         }
         const auto hideLand = [&](RE::TESObjectCELL* cell) {
             if (!cell) return;
@@ -217,6 +386,14 @@ namespace Tailor::Preview
             HideBranch(player->Get3D(true));
         }
         KeepActorVisible(_actorRoot.get());
+        for (const RE::NiAVObject* ancestor : _protectedAncestors) {
+            if (auto* multiBound = const_cast<RE::NiAVObject*>(ancestor)->AsMultiBoundNode()) {
+                if (!multiBound->GetFlags().any(RE::NiAVObject::Flag::kAlwaysDraw)) {
+                    _alwaysDraw.try_emplace(multiBound, multiBound);
+                    multiBound->GetFlags().set(RE::NiAVObject::Flag::kAlwaysDraw);
+                }
+            }
+        }
         HideWeapons(actor);
         if (!_logged) {
             logger::info("Tailor live scene isolated: target={:08X}, hidden nodes={}, actor/stage draw nodes={}, hidden weapon nodes={}",
@@ -345,12 +522,18 @@ namespace Tailor::Preview
         float distance, float fov, std::int64_t now, bool appearanceChanged)
     {
         auto* root = actor ? actor->Get3D(false) : nullptr;
-        if (!root || actor->GetParentCell() != _cell || SceneOf(root) != _scene.get()) return false;
+        if (!root || actor->GetParentCell() != _cell || SceneOf(root) != _scene.get()) {
+            ReleaseCullingBypass();
+            return false;
+        }
         const bool rebuilt = root != _actorRoot.get();
         _actorRoot.reset(root);
-        if (!Fit(camera, approach, center, distance, fov)) return false;
-        ReleaseDetachedDrawNodes();
+        if (!Fit(camera, approach, center, distance, fov)) {
+            ReleaseCullingBypass();
+            return false;
+        }
         RefreshProtectedAncestors();
+        ReleaseDetachedDrawNodes();
         // Leave scene/sky fog to Skyrim. The frame probe found scene fog reset
         // before every tick; CursorMenu must not compete with those updates.
         HideWorldFeeders();
@@ -362,6 +545,7 @@ namespace Tailor::Preview
             Sweep(actor);
             _nextSweep = now + 250;
         }
+        EngageCullingBypass();
         _lastCamera = camera;
         _lastApproach = approach;
         return true;
@@ -369,6 +553,7 @@ namespace Tailor::Preview
 
     void PreviewScene::End() noexcept
     {
+        ReleaseCullingBypass();
         if (_logged) logger::info("Tailor preview background: world feeder visibility reasserted {} time(s)", _worldFeederReculls);
         _inHideBranch = false;
         _protectedAncestors.clear();
@@ -391,5 +576,7 @@ namespace Tailor::Preview
         _scene.reset();
         _cell = nullptr;
         _nextSweep = 0;
+        _worldFeederReculls = 0;
+        _logged = false;
     }
 }

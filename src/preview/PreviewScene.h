@@ -10,11 +10,15 @@ namespace Tailor::Preview
     class PreviewScene
     {
     public:
+        ~PreviewScene() noexcept;
+        static void InstallHooks();
+        static void RecordMainThread() noexcept;
         bool Begin(RE::Actor* actor);
         bool Tick(RE::Actor* actor, const RE::NiPoint3& camera,
             const RE::NiPoint3& approach, const RE::NiPoint3& center,
             float distance, float fov, std::int64_t now, bool appearanceChanged);
         void End() noexcept;
+        void ReleaseCullingBypass() noexcept;
         // Begin failed because the game found no backdrop mesh (Tailor/Preview/tailor_brown_plane.nif).
         [[nodiscard]] bool BackdropMissing() const noexcept { return _backdropMissing; }
     private:
@@ -28,6 +32,7 @@ namespace Tailor::Preview
         void Sweep(RE::Actor* actor);
         void HideWeapons(RE::Actor* actor);
         void HideWorldFeeders();
+        void EngageCullingBypass();
 
         RE::NiPointer<RE::ShadowSceneNode> _scene;
         RE::NiPointer<RE::NiNode> _stageParent;
@@ -45,6 +50,8 @@ namespace Tailor::Preview
         std::uint64_t _worldFeederReculls{0};
         RE::TESObjectCELL* _cell{nullptr}; // identity only, session ends on cell change
         std::unordered_set<const RE::NiAVObject*> _protectedAncestors;
+        std::array<RE::Setting*, 3> _cullingSettings{};
+        bool _cullingBypassEngaged{false};
         bool _inHideBranch{false};
         bool _logged{false};
         bool _backdropMissing{false};

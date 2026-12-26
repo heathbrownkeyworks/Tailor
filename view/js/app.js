@@ -14,12 +14,55 @@
         { key: 'export', art: 'export' }, { key: 'import', art: 'import' },
         { key: 'wigs', art: 'wigs' }, { key: 'haircolor', art: 'haircolor' }, { key: 'addwigs', art: 'addwigs' }, { key: 'settings', art: 'settings' }
     ];
+    const VALID_THEMES = ['skyrim', 'regal', 'obsidian', 'frost', 'ostim'];
+    const THEME_LABELS = { skyrim: 'Lodestar', regal: 'Regal', obsidian: 'Obsidian', frost: 'Frost', ostim: 'OStim' };
+    let pendingTheme = null;
     const app = {
         state: R.initialState(), ready: false, pages, settings: {},
+        themeState: { id: 'skyrim', fromLodestar: false, lodestarScale: 0.8 },
+        applyTheme, themeLabel: id => THEME_LABELS[id] || id,
         registerPage, navigate, setState, render, refreshPrompts: renderPrompts, back, startCycle, edit, confirmCycle, confirm, prompt, toast, emit, on, header, forgetScroll, reveal, focusIdentity, restoreFocus, setScale,
         model: topic => B.get(topic), switchBusy, openGeneration, glyph, input: () => document.documentElement.dataset.mlInput === 'gamepad' && T.pad && T.pad.navigation() ? 'gamepad' : 'keyboard'
     };
     T.app = app;
+
+    function flushPendingTheme() {
+        if (!pendingTheme || typeof window.lodestarTheme !== 'function') return;
+        const p = pendingTheme;
+        pendingTheme = null;
+        window.lodestarTheme(p.id, { fromLodestar: !!p.fromLodestar });
+        const sel = document.getElementById('tailor-theme-select');
+        if (sel) sel.classList.toggle('is-locked', !!p.fromLodestar);
+    }
+    // Never passes Lodestar's raw scale into --ls-scale so Tailor's calibrated 1600x900 fit isn't clobbered.
+    function applyTheme(themeId, fromLodestar, lodestarScale) {
+        const from = !!fromLodestar;
+        let id = themeId;
+        if (!VALID_THEMES.includes(id)) {
+            if (from) return;   // unknown theme id from a newer Lodestar: keep current theme & unlocked selector
+            id = 'skyrim';
+        }
+        const scale = typeof lodestarScale === 'number' && Number.isFinite(lodestarScale) ? lodestarScale : 0;
+        const lockChanged = app.themeState.fromLodestar !== from;
+        document.documentElement.dataset.theme = id;
+        app.themeState = { id, fromLodestar: from, lodestarScale: scale };
+        if (typeof window.lodestarTheme === 'function') {
+            pendingTheme = null;
+            window.lodestarTheme(id, { fromLodestar: from });
+        } else {
+            pendingTheme = { id, fromLodestar: from, lodestarScale: scale };
+        }
+        const sel = document.getElementById('tailor-theme-select');
+        if (sel) sel.classList.toggle('is-locked', from);
+        if (app.ready && app.state.page === 'settings') {
+            if (lockChanged) render();
+            else {
+                const detail = document.querySelector('.setting-row.theme-row .setting-text > span');
+                if (detail) detail.textContent = t(from ? 'settings.theme.detailLodestar' : 'settings.theme.detail');
+            }
+        }
+    }
+    window.tailorApplyTheme = applyTheme;
 
     function on(event, fn) { (listeners[event] = listeners[event] || []).push(fn); }
     function fire(event, arg) { for (const fn of listeners[event] || []) fn(arg); }
@@ -163,7 +206,7 @@
     }
     // What holds the target: the cycle, a preview or the hair editor. The strip's switch and the prompt bar's share it.
     function switchBusy(s) { return s.page === 'cycle' || s.outfitPreview || s.wigPreview || s.hairEditor; }
-    // The target switch: between Add wigs and Settings behind a separator, it names the view it
+    // The target switch: between Add wigs and Settings behind a separator (Heath, 2026-11-04), it names the view it
     // goes to and shows its art, the player's helmet from an NPC and the hooded Nord from the player; the prompt bar
     // still names the target. Disabled without another view to go to, and while the target is held.
     function targetSwitch() {
@@ -185,7 +228,7 @@
                 b.addEventListener('click', () => { ui.sound('click'); go(p.key); });
                 strip.append(b);
             });
-            strip.append(ui.h('i', { class: 'strip-bar is-off', 'aria-hidden': 'true' }));
+            strip.append(ui.h('i', { class: 'strip-bar is-off', 'aria-hidden': 'true' }, ui.h('i', { class: 'strip-pip', 'aria-hidden': 'true' })));
         }
         const active = stripKey();
         for (const b of strip.querySelectorAll('.page:not(.target)')) {
@@ -209,6 +252,7 @@
         o = o || {};
         const head = ui.h('div', { class: 'work-head' });
         if (o.back) head.append(ui.button({ label: t('button.back'), icon: 'back', cls: 'back', onClick: () => back() }));
+        head.append(ui.h('i', { class: 'tl-pip', 'aria-hidden': 'true' }));
         head.append(ui.h('h1', { class: 'work-title', text: title }));
         if (o.subtitle) head.append(ui.h('span', { class: 'work-sub', text: o.subtitle }));
         if (o.right) head.append(ui.h('span', { class: 'head-right' }, o.right));
@@ -222,8 +266,8 @@
     }
     // ── Scroll memory ─────────────────────────────────────────────────────
     // A render rebuilds the zones, so every scroller would start at the top after each change (a wig added, say).
-    // Each list, the swatch grids and the condensed card keep their position across the renders of a page,
-    // keyed by the page and the scroller's class (its state classes left out), numbered among its kind; the
+    // Each list, the swatch grids and the condensed card keep their position across the renders of a page (Heath,
+    // 2026-11-05), keyed by the page and the scroller's class (its state classes left out), numbered among its kind; the
     // rack's list is Outfits'. Each page keeps its own memory, so a list is where it was when the player comes back to
     // it from a sub-page, a dialog or another tab (the owner's fixes of 2026-11-12). A list starts at the top when it
     // shows another list: forgetScroll before the render forgets the page's own memory (another wig category, another
@@ -309,9 +353,15 @@
         return null;
     }
     // Focuses the control an identity names (focusIdentity) without moving any scroller; true when it found one.
-    function restoreFocus(id) {
+    function restoreFocus(id, retried) {
         const el = id && findFocus(id);
-        if (!el) return false;
+        if (!el) {
+            if (!retried && id && id.ml) {
+                const ce = [...document.querySelectorAll('[data-ml-id]')].find(a => a.getAttribute('data-ml-id') === id.ml);
+                if (ce && /^LS-/.test(ce.tagName)) Promise.resolve().then(() => Promise.resolve().then(() => restoreFocus(id, true)));
+            }
+            return false;
+        }
         const root = document.getElementById('app'), tops = scrollers(root).map(([, s]) => [s, s.scrollTop]);
         el.focus({ preventScroll: true });
         for (const [s, top] of tops) if (s.scrollTop !== top) s.scrollTop = top;
@@ -332,10 +382,18 @@
         root.dataset.page = s.page + (s.wigs ? '-wigs' : '');
         root.dataset.layout = p && p.layout ? (typeof p.layout === 'function' ? p.layout(s) : p.layout) : 'card';
         renderStrip();
-        const left = document.getElementById('work-left'), right = document.getElementById('work-right'), stage = document.getElementById('stage-clear');
+        const leftZone = document.getElementById('work-left'), rightZone = document.getElementById('work-right'), stage = document.getElementById('stage-clear');
         stage.replaceChildren();
-        if (p && p.render) p.render(s, B, { left, right, stage });
-        else { left.replaceChildren(header(t('title.' + s.page) === 'title.' + s.page ? s.page : t('title.' + s.page), { back: s.page !== 'main' })); right.replaceChildren(); }
+        if (p && p.render) {
+            const leftBody = ui.panelBody(leftZone), rightBody = ui.panelBody(rightZone);
+            p.render(s, B, { left: leftBody, right: rightBody, stage });
+            if (!leftBody.childElementCount) leftZone.replaceChildren();
+            if (!rightBody.childElementCount) rightZone.replaceChildren();
+        } else {
+            const leftBody = ui.panelBody(leftZone);
+            leftBody.replaceChildren(header(t('title.' + s.page) === 'title.' + s.page ? s.page : t('title.' + s.page), { back: s.page !== 'main' }));
+            rightZone.replaceChildren();
+        }
         restoreScroll(root, page);
         if (revealRow && revealRow.isConnected) revealRow.scrollIntoView({ block: 'nearest' });
         revealRow = null;
@@ -389,6 +447,8 @@
             app.settings = value;
             if (typeof value.uiScale === 'number' && value.uiScale !== F.scale()) F.setScale(value.uiScale);
             document.documentElement.classList.toggle('perf', !!value.performanceMode);   // Performance mode: no animations, transitions or sparks
+            if (value.fromLodestar && value.lodestarTheme) applyTheme(value.lodestarTheme, true, value.lodestarScale);
+            else if (value.theme) applyTheme(value.theme, false, 0);
         }
         if (opening) return;
         const before = app.state.page + '/' + app.state.wigs;
@@ -413,7 +473,7 @@
         const p = current();
         if (p && p.keys && p.keys(e, app.state) === true) e.preventDefault();
     });
-    // Interface scale: applied, saved as the uiScale setting, named by a toast, and the page drawn
+    // Interface scale (Heath, 2026-11-05): applied, saved as the uiScale setting, named by a toast, and the page drawn
     // again so Settings' stepper shows it. The stepper and the keys below both come here.
     function setScale(percent) {
         F.setScale(percent);
@@ -440,8 +500,15 @@
         for (const topic of B.TOPICS) B.on(topic, value => onPublish(topic, value));
         if (F.onFit) F.onFit(placeStripBar);   // the tabs move when the stage condenses
         F.apply();
+        applyTheme('skyrim', false, 0.8);
         render();
         app.ready = true;
+        Promise.resolve().then(flushPendingTheme);
+        window.addEventListener('load', flushPendingTheme);
+        if (typeof customElements !== 'undefined' && typeof customElements.whenDefined === 'function') {
+            customElements.whenDefined('ls-theme-select').then(flushPendingTheme);
+            customElements.whenDefined('ls-panel').then(() => { flushPendingTheme(); render(); });
+        }
         if (window.__tailorMock && window.__tailorMock.onAppReady) window.__tailorMock.onAppReady();
     }
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot); else boot();

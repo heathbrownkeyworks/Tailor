@@ -27,6 +27,9 @@
 #include "ui/magelight/MagelightHost.h"
 #include "keyhandler/keyhandler.h"
 #include "keyhandler/HotkeyBinding.h"
+#include "LodestarAPI/LodestarAPI.h"
+
+#include <cstring>
 
 
 namespace
@@ -161,6 +164,19 @@ static void SKSEMessageHandler(SKSE::MessagingInterface::Message* message)
     }
 }
 
+static void OnLodestarMessage(SKSE::MessagingInterface::Message* a_message)
+{
+    if (!a_message) return;
+    if (a_message->type == LodestarAPI::kThemeMessage &&
+        a_message->data &&
+        a_message->dataLen >= sizeof(LodestarAPI::ThemeMessage)) {
+        const auto& msg = *static_cast<const LodestarAPI::ThemeMessage*>(a_message->data);
+        if (msg.version < 1) return;
+        std::string theme(msg.theme, strnlen(msg.theme, sizeof(msg.theme)));
+        TailorUI::GetSingleton().OnLodestarThemeMessage(theme, msg.scale);
+    }
+}
+
 extern "C" DLLEXPORT bool SKSEAPI SKSEPlugin_Load(const SKSE::LoadInterface* a_skse)
 {
     REL::Module::reset();
@@ -187,6 +203,7 @@ extern "C" DLLEXPORT bool SKSEAPI SKSEPlugin_Load(const SKSE::LoadInterface* a_s
     SmoothCamCompat::GetSingleton().DetectInstalled(a_skse);
 
     g_messaging->RegisterListener("SKSE", SKSEMessageHandler);
+    g_messaging->RegisterListener(LodestarAPI::kPluginName, OnLodestarMessage);
 
     return true;
 }

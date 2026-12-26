@@ -9,8 +9,20 @@
 
 namespace Tailor
 {
-    // The Settings screen's switches and the interface scale, kept in settings.json for every save. Each switch
-    // starts off; the scale starts at 100 and stays within the page's 70..170.
+    inline constexpr std::string_view kDefaultTheme = "skyrim";
+
+    [[nodiscard]] constexpr bool IsValidTheme(std::string_view theme) noexcept
+    {
+        return theme == "skyrim" || theme == "regal" || theme == "obsidian" || theme == "frost" || theme == "ostim";
+    }
+
+    [[nodiscard]] inline std::string ValidateTheme(std::string_view theme)
+    {
+        return IsValidTheme(theme) ? std::string(theme) : std::string(kDefaultTheme);
+    }
+
+    // The Settings screen's switches, the interface scale and theme, kept in settings.json for every save. Each switch
+    // starts off; the scale starts at 100 and stays within the page's 70..170; the theme starts at "skyrim".
     struct Preferences
     {
         bool disableFavorite = false;  // keep the Tailor power out of Favorites
@@ -18,6 +30,7 @@ namespace Tailor
         bool hideHelmets = false;      // helmets and hoods outside Adventuring and combat
         bool performanceMode = false;  // the page without animations, transitions or sparks
         int uiScale = 100;             // the page's interface scale, percent
+        std::string theme{kDefaultTheme};  // standalone theme when Lodestar is absent
         bool operator==(const Preferences&) const = default;
     };
 
@@ -36,7 +49,7 @@ namespace Tailor
 
     // settings.json's text. A missing switch stays off. One that isn't true or false stays off and is
     // named in `ignored`, and so is a file that isn't a JSON object ("settings.json"). A scale that isn't a
-    // number stays 100 and is named; one out of range is clamped.
+    // number stays 100 and is named; one out of range is clamped. An invalid theme stays "skyrim" and is named.
     [[nodiscard]] inline Preferences ParsePreferences(std::string_view text, std::vector<std::string>& ignored)
     {
         Preferences preferences;
@@ -55,6 +68,15 @@ namespace Tailor
             if (it->is_number()) preferences.uiScale = ClampScale(static_cast<int>(it->get<double>()));
             else ignored.emplace_back("uiScale");
         }
+        if (const auto it = json.find("theme"); it != json.end()) {
+            if (it->is_string()) {
+                const auto value = it->get<std::string>();
+                if (IsValidTheme(value)) preferences.theme = value;
+                else ignored.emplace_back("theme");
+            } else {
+                ignored.emplace_back("theme");
+            }
+        }
         return preferences;
     }
 
@@ -62,6 +84,6 @@ namespace Tailor
     {
         return nlohmann::json{{"disableFavorite", preferences.disableFavorite}, {"hideWeapons", preferences.hideWeapons},
             {"hideHelmets", preferences.hideHelmets}, {"performanceMode", preferences.performanceMode},
-            {"uiScale", preferences.uiScale}}.dump(2);
+            {"uiScale", preferences.uiScale}, {"theme", preferences.theme}}.dump(2);
     }
 }

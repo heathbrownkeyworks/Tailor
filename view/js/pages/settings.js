@@ -15,12 +15,33 @@
 
     function switchRow(name, on) {
         const sw = ui.switchDiamond({ on, label: t(on ? 'settings.on' : 'settings.off'), mlId: 'switch:' + name, onToggle: v => {
-            sw.set(v); sw.querySelector('span').textContent = t(v ? 'settings.on' : 'settings.off');
+            sw.set(v);
+            sw.label = t(v ? 'settings.on' : 'settings.off');
             app.emit('tailorSetSetting', { name, on: v });
         } });
         return ui.h('div', { class: 'setting-row' },
             ui.h('div', { class: 'setting-text' }, ui.h('b', { text: t(`settings.${name}.label`) }), ui.h('span', { text: t(`settings.${name}.detail`) })),
             ui.help(t(`settings.${name}.help`)), sw);
+    }
+    function themeRow() {
+        const sel = document.createElement('ls-theme-select');
+        sel.id = 'tailor-theme-select';
+        sel.setAttribute('data-ml-id', 'theme:select');
+        sel.addEventListener('change', e => {
+            const next = e.detail && e.detail.theme;
+            if (!next) return;
+            app.applyTheme(next, false, 0);
+            app.emit('tailorSetSetting', { name: 'theme', value: next });
+            app.toast(t('toast.theme', { name: app.themeLabel(next) }));
+        });
+        const fromLodestar = !!(app.themeState && app.themeState.fromLodestar);
+        sel.classList.toggle('is-locked', fromLodestar);
+        return ui.h('div', { class: 'setting-row theme-row' },
+            ui.h('div', { class: 'setting-text' },
+                ui.h('b', { text: t('settings.theme.label') }),
+                ui.h('span', { text: t(fromLodestar ? 'settings.theme.detailLodestar' : 'settings.theme.detail') })),
+            ui.help(t('settings.theme.help')),
+            sel);
     }
     function scaleRow(scale) {
         const value = ui.h('span', { class: 'scale-value', text: t('label.percent', { value: scale }) });
@@ -78,13 +99,14 @@
         const left = zones.left;
         const settings = B.get('tailorSetSettings') || {};
         left.replaceChildren(app.header(t('title.settings'), { back: true, subtitle: t('settings.subtitle') }));
-        left.append(ui.eyebrow(t('settings.section.outfits')));
-        left.append(ui.h('div', { class: 'setting-rows' }, ...SWITCHES.map(name => switchRow(name, !!settings[name]))));
-        left.append(ui.eyebrow(t('settings.section.interface')));
-        // The scale in force, which the plugin's uiScale set at the open; Performance mode shows what the plugin holds.
-        left.append(ui.h('div', { class: 'setting-rows' }, scaleRow(F.scale()), switchRow('performanceMode', !!settings.performanceMode)));
-        left.append(ui.eyebrow(t('settings.section.hotkey')));
-        left.append(ui.h('div', { class: 'setting-rows' }, hotkeyRow(settings.hotkey || {}, s)));
+        left.append(ui.h('div', { class: 'setting-scroll' },
+            ui.eyebrow(t('settings.section.outfits')),
+            ui.h('div', { class: 'setting-rows' }, ...SWITCHES.map(name => switchRow(name, !!settings[name]))),
+            ui.eyebrow(t('settings.section.interface')),
+            // The scale in force, which the plugin's uiScale set at the open; Performance mode shows what the plugin holds.
+            ui.h('div', { class: 'setting-rows' }, themeRow(settings), scaleRow(F.scale()), switchRow('performanceMode', !!settings.performanceMode)),
+            ui.eyebrow(t('settings.section.hotkey')),
+            ui.h('div', { class: 'setting-rows' }, hotkeyRow(settings.hotkey || {}, s))));
     }
 
     app.registerPage('settings', {
@@ -95,7 +117,7 @@
         back() { if (armed) { disarm(); app.render(); return true; } return false; },
         prompts() {
             return [
-                { action: 'accept', label: t('prompt.select'), onClick: () => { const a = document.activeElement; if (a && a.classList.contains('switch')) a.click(); } },
+                { action: 'accept', label: t('prompt.select'), onClick: () => { const a = document.activeElement; if (a && (a.classList.contains('switch') || a.classList.contains('tl-toggle') || a.getAttribute('role') === 'switch')) a.click(); } },
                 { action: 'cancel', label: t('prompt.back'), onClick: () => app.back() }
             ];
         }

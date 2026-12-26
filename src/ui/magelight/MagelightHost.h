@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstdint>
 #include <string>
+#include <string_view>
 
 namespace MAGELIGHT_API
 {
@@ -31,6 +32,8 @@ namespace Tailor::Magelight
         // The wheel step for the view: three stage rows a notch at the stage's zoom (HostPolicy.h, WheelStep). Set on
         // every open and whenever the interface scale changes; a step the view already has is not set again.
         void ApplyScrollStep();
+        void InvokeTheme(std::string_view themeId, bool fromLodestar, float lodestarScale);
+        void ApplyCursorTint(std::string_view themeId);
         // Our view holds UI mode and the game window is in the foreground.
         [[nodiscard]] bool HasFocus() const;
         // Why HasFocus() is false, for the log: no UI mode on our view yet, the game paused by a menu (named), or the

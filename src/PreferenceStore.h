@@ -23,6 +23,9 @@ public:
     // Sets the interface scale (clamped to 70..170) and saves the file; false, the scale unchanged, when
     // the file could not be saved.
     bool SetScale(int percent);
+    // Sets the standalone theme and saves the file; false, the theme unchanged, for an invalid theme or
+    // when the file could not be saved.
+    bool SetTheme(std::string_view theme);
 
 private:
     PreferenceStore() = default;

@@ -32,6 +32,8 @@
 #include "wig/WigManager.h"
 
 #include <algorithm>
+#include <cctype>
+#include <cmath>
 #include <limits>
 #include <stdexcept>
 
@@ -1908,21 +1910,25 @@ void TailorUI::Initialize()
     });
 
     // A Settings switch, saved for every save at once: {name, on}. Disable Tailor Favorite applies now; Hide
-    // Weapons and Hide Helmets at the first situation poll after Tailor closes. The interface scale arrives as
-    // {name: "uiScale", value} and is kept in the same file.
+    // Weapons and Hide Helmets at the first situation poll after Tailor closes. The interface scale and theme arrive as
+    // {name: "uiScale"|"theme", value} and are kept in the same file.
     RegisterAction("tailorSetSetting", [](const char* data) {
         std::string name;
         bool on = false;
         std::optional<int> scale;
+        std::optional<std::string> theme;
         try {
             const auto json = nlohmann::json::parse(data ? data : "");
             name = json.at("name").get<std::string>();
             if (json.contains("value")) {
-                if (name != "uiScale" || !json.at("value").is_number()) {
-                    logger::warn("tailorSetSetting: '{}' came with a value that isn't the interface scale; ignored", name);
+                if (name == "uiScale" && json.at("value").is_number()) {
+                    scale = static_cast<int>(json.at("value").get<double>());
+                } else if (name == "theme" && json.at("value").is_string()) {
+                    theme = json.at("value").get<std::string>();
+                } else {
+                    logger::warn("tailorSetSetting: '{}' came with a value that isn't valid; ignored", name);
                     return;
                 }
-                scale = static_cast<int>(json.at("value").get<double>());
             } else {
                 on = json.at("on").get<bool>();
             }
@@ -1930,11 +1936,18 @@ void TailorUI::Initialize()
             logger::warn("tailorSetSetting: {}", e.what());
             return;
         }
-        QueueOpenAction([name = std::move(name), on, scale]() {
+        QueueOpenAction([name = std::move(name), on, scale, theme = std::move(theme)]() {
             if (scale) {
                 if (PreferenceStore::GetSingleton().SetScale(*scale)) {
                     TailorUI::GetSingleton().SendSettings();
                     Tailor::Magelight::MagelightHost::GetSingleton().ApplyScrollStep();   // the wheel step follows the stage's zoom
+                }
+                return;
+            }
+            if (theme) {
+                if (PreferenceStore::GetSingleton().SetTheme(*theme)) {
+                    TailorUI::GetSingleton().SyncThemeToHost();
+                    TailorUI::GetSingleton().SendSettings();
                 }
                 return;
             }
@@ -2173,6 +2186,7 @@ void TailorUI::OnHostShown()
     SendWigTargetUpdate();
     SendWigCategories();
     SendSettings();
+    SyncThemeToHost();
     SendLibraryState();
     Publish("tailorShowPanel");
     SendPreviewState();
@@ -3023,9 +3037,66 @@ void TailorUI::SendSettings()
         TailorAPI::IsHotkeyEnabled()));
     hotkey["modifier"] = std::string(Tailor::Hotkey::ModifierName(settings.GetModifierKey()));
     hotkey["key"] = Tailor::Hotkey::KeyName(activateVk, settings.GetActivateKey());
+    bool fromLodestar = false;
+    std::string lodestarTheme;
+    float lodestarScale = 0.8f;
+    {
+        std::scoped_lock lock(_themeMutex);
+        fromLodestar = _hasLodestarTheme && !_lodestarTheme.empty();
+        lodestarTheme = _lodestarTheme;
+        lodestarScale = _lodestarScale;
+    }
     Publish("tailorSetSettings", {{"disableFavorite", preferences.disableFavorite},
         {"hideWeapons", preferences.hideWeapons}, {"hideHelmets", preferences.hideHelmets},
-        {"performanceMode", preferences.performanceMode}, {"uiScale", preferences.uiScale}, {"hotkey", hotkey}});
+        {"performanceMode", preferences.performanceMode}, {"uiScale", preferences.uiScale},
+        {"theme", preferences.theme}, {"fromLodestar", fromLodestar},
+        {"lodestarTheme", lodestarTheme}, {"lodestarScale", lodestarScale}, {"hotkey", hotkey}});
+}
+
+void TailorUI::OnLodestarThemeMessage(std::string_view theme, float scale)
+{
+    std::string clean;
+    clean.reserve(theme.size());
+    for (unsigned char ch : theme) {
+        if (std::isalnum(ch) || ch == '-' || ch == '_')
+            clean.push_back(static_cast<char>(std::tolower(ch)));
+        else
+            break;
+    }
+    if (clean.empty()) return;
+    const float safeScale = (std::isfinite(scale) && scale > 0.0f) ? std::clamp(scale, 0.5f, 1.5f) : 0.8f;
+    {
+        std::scoped_lock lock(_themeMutex);
+        _hasLodestarTheme = true;
+        _lodestarTheme = clean;
+        _lodestarScale = safeScale;
+    }
+    logger::info("TailorUI: received Lodestar theme '{}' (scale {:.2f})", clean, safeScale);
+    SyncThemeToHost();
+    if (IsOpen()) {
+        if (auto* tasks = SKSE::GetTaskInterface()) {
+            tasks->AddTask([this]() {
+                if (IsOpen()) SendSettings();
+            });
+        }
+    }
+}
+
+void TailorUI::SyncThemeToHost() const
+{
+    bool fromLodestar = false;
+    std::string lodestarTheme;
+    float scale = 0.8f;
+    {
+        std::scoped_lock lock(_themeMutex);
+        fromLodestar = _hasLodestarTheme && !_lodestarTheme.empty();
+        lodestarTheme = _lodestarTheme;
+        scale = _lodestarScale;
+    }
+    const std::string effective = fromLodestar ? lodestarTheme : PreferenceStore::GetSingleton().Get().theme;
+    auto& host = Tailor::Magelight::MagelightHost::GetSingleton();
+    host.ApplyCursorTint(effective);
+    host.InvokeTheme(effective, fromLodestar, scale);
 }
 
 // While outfits.json or library.json has saves off (a file Tailor couldn't fully read at startup), the screen

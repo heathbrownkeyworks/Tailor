@@ -23,7 +23,7 @@
     // a situation card, a swatch, a plain control (not Back, not a help badge, not a text field), the stage's buttons,
     // then the strip's active tab.
     function firstFocus() {
-        for (const sel of ['.row.is-selected', '.row', '.sit-card', '.swatch', '.btn:not(.back):not(.help), .select, .switch', SELECTOR]) {
+        for (const sel of ['.row.is-selected', '.row', '.sit-card', '.swatch', '.btn:not(.back):not(.help), .select, .switch, [role="switch"]', SELECTOR]) {
             for (const zone of ['#work-left', '#work-right']) {
                 const root = document.querySelector(zone);
                 const hit = root && [...root.querySelectorAll(sel)].find(el => live(el) && !text(el));
@@ -79,7 +79,7 @@
     // Before any scope's defaults; true takes the input. A dialog or a menu on top answers for itself.
     function handle(e) {
         if (e.phase === 'cancel') { numEdit = null; return false; }
-        // The right stick turns the NPC while they are framed (there is no rotation mode); elsewhere
+        // The right stick turns the NPC while they are framed (no rotation mode: Heath, 2026-11-04); elsewhere
         // Magelight scrolls with it. One change per host batch, so rotateTo sends it as it is: nothing to coalesce.
         if (e.control === 'rightStick' && e.phase === 'change') {
             if (ui.modalOpen() || ui.menuOpen() || !T.preview.framed(app.state)) return false;
@@ -89,6 +89,12 @@
         if (ui.modalOpen() || ui.menuOpen()) return false;
         if (e.phase !== 'press' && e.phase !== 'repeat') return false;
         const sel = selected();
+        // Let <ls-theme-select> step itself on Left/Right instead of moving focus away.
+        if ((e.action === 'left' || e.action === 'right') && sel && sel.closest && sel.closest('ls-theme-select')) {
+            const host = sel.closest('ls-theme-select');
+            host.dispatchEvent(new KeyboardEvent('keydown', { key: e.action === 'left' ? 'ArrowLeft' : 'ArrowRight', bubbles: true, cancelable: true }));
+            return true;
+        }
         // Up and down step an RGB field being edited by one (held: again and again).
         if ((e.action === 'up' || e.action === 'down') && num(sel) && numEdit === sel) {
             const min = Number(sel.dataset.min), max = Number(sel.dataset.max);

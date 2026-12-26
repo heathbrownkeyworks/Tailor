@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <filesystem>
+#include <mutex>
 #include <optional>
 #include <set>
 
@@ -67,6 +68,8 @@ public:
     void SendWigSituationData();
 
     void SendSettings();
+    void OnLodestarThemeMessage(std::string_view theme, float scale);
+    void SyncThemeToHost() const;
 
     // Whether outfits and categories can be changed this session, for the screen (tailorSetLibraryState).
     void SendLibraryState();
@@ -119,4 +122,9 @@ private:
     std::uint64_t _cachedCycleStoreRevision = 0;
     nlohmann::json _cachedCycleItems;
     std::vector<int> _cachedCycleArmorRatings;
+
+    mutable std::mutex _themeMutex;
+    bool _hasLodestarTheme = false;
+    std::string _lodestarTheme;
+    float _lodestarScale = 0.8f;
 };

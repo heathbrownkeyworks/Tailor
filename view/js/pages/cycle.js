@@ -52,7 +52,7 @@
         const right = zones.right;
         right.replaceChildren();
         const card = ui.h('div', { class: 'card rack' });
-        card.append(ui.h('div', { class: 'rack-head' }, ui.h('span', { class: 'eyebrow', text: s.wigs ? t('title.hairDresser') : t('title.dressing') }), ui.h('span', { class: 'rack-cat', text: s.categoryName, title: s.categoryName }), ui.help(t('help.cycle'))));
+        card.append(ui.h('div', { class: 'rack-head' }, ui.h('span', { class: 'eyebrow', text: s.wigs ? t('title.hairDresser') : t('title.dressing') }), ui.h('i', { class: 'tl-pip', 'aria-hidden': 'true' }), ui.h('span', { class: 'rack-cat', text: s.categoryName, title: s.categoryName }), ui.help(t('help.cycle'))));
         const name = total > 0 ? data.name || '' : '—';
         const title = ui.h('span', { class: 'rack-title', text: name, title: name });
         card.append(ui.h('div', { class: 'rack-name' }, title, !s.wigs && data.armorRating > 0 ? ui.rating(data.armorRating) : null));
@@ -75,7 +75,7 @@
             options: () => items.map(it => ({ value: it.index, label: it.name, selected: it.index === index })),
             onChange: value => { s.jumpOpen = false; jumped = true; stepped = null; app.emit(s.wigs ? 'wiggyCycleToIndex' : 'tailorCycleToIndex', { index: value }); } });
         card.append(jump);
-        // Set outfit and Cancel do what Enter and Escape do here (design 5.8); Set outfit is the zone's molten button.
+        // Set outfit and Cancel do what Enter and Escape do here (design 5.8); Set outfit is the zone's primary accent button.
         const buttons = ui.actions(
             ui.button({ label: t(s.wigs ? 'prompt.setWig' : 'prompt.setOutfit'), tone: 'gradient', icon: 'check', disabled: total === 0, mlId: 'rack:set', onClick: () => app.confirmCycle() }),
             ui.button({ label: t('button.cancel'), mlId: 'rack:cancel', onClick: () => app.back() }));

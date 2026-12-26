@@ -10,6 +10,7 @@ Tailor is licensed as described in [LICENSING.md](LICENSING.md). The following t
 - Tailor's interface is the page in `view/`, hosted in game by Magelight UI, which is a separate runtime requirement and is not included. The Magelight UI API header `src/ui/magelight/MagelightUI_API.h` is compiled into `Tailor.dll`. Copyright (c) 2026 Severause. Its MIT license is included in `licenses/MagelightUI-MIT.txt`.
 - The control glyphs in `view/js/icons.js` are from Lucide 1.7.0. Copyright (c) 2026 Lucide Icons and Contributors. Its ISC license is included in `licenses/Lucide-ISC.txt`.
 - The Sofia Sans Semi Condensed font in `view/fonts/` (weights 500, 600 and 700, WOFF files from fontsource 5.3.0) is used under the SIL Open Font License, included in `licenses/SofiaSansSemiCondensed-OFL.txt`. Copyright 2019 The Sofia Sans Project Authors. The six Cyrillic files have their character map changed to the standard, non-Bulgarian letterforms; the font declares no Reserved Font Name. It is installed under `Magelight/Tailor/fonts`.
+- The Lodestar UI kit in `view/lodestar-kit/` (`lodestar-ui.css`, `lodestar-ui.js`, and `icons/corner.png`) provides the shared theme system and controls. Its embedded fonts are licensed under the SIL Open Font License 1.1, included in `licenses/LodestarKit-Fonts-OFL-1.1.txt` (and `view/lodestar-kit/OFL-1.1.txt`).
 - zlib (static) decompresses plugin records for `src/outfit/NpcRecordReader.cpp`. Its license is the zlib License, retained in the dependency's `zlib.h`.
 
 ## Menu Studio-derived preview-backdrop material

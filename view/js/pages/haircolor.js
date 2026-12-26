@@ -126,10 +126,14 @@
         const vertical = ctx.createLinearGradient(0, y0, 0, y0 + side);
         vertical.addColorStop(0, 'rgba(0,0,0,0)'); vertical.addColorStop(1, '#000');
         ctx.fillStyle = vertical; ctx.fillRect(x0, y0, side, side);
-        ctx.strokeStyle = '#fff'; ctx.lineWidth = 2;
         const angle = h * 2 * Math.PI;
-        ctx.beginPath(); ctx.arc(c + Math.cos(angle) * RING, c + Math.sin(angle) * RING, 7, 0, 2 * Math.PI); ctx.stroke();
-        ctx.beginPath(); ctx.arc(x0 + sat * side, y0 + (1 - val) * side, 5, 0, 2 * Math.PI); ctx.stroke();
+        const hx = c + Math.cos(angle) * RING, hy = c + Math.sin(angle) * RING;
+        const sx = x0 + sat * side, sy = y0 + (1 - val) * side;
+        for (const [strokeStyle, lineWidth] of [['rgba(0,0,0,0.65)', 3.5], ['#fff', 1.75]]) {
+            ctx.strokeStyle = strokeStyle; ctx.lineWidth = lineWidth;
+            ctx.beginPath(); ctx.arc(hx, hy, 7, 0, 2 * Math.PI); ctx.stroke();
+            ctx.beginPath(); ctx.arc(sx, sy, 5, 0, 2 * Math.PI); ctx.stroke();
+        }
     }
     function renderCustom(s, B, zones) {
         const left = zones.left;
@@ -137,7 +141,8 @@
         left.replaceChildren(app.header(t('title.customColors'), { back: true, help: 'help.customColors' }));
         const canvas = ui.h('canvas', { class: 'wheel', width: SIZE, height: SIZE, 'aria-label': t('title.customColors') });
         const bar = ui.h('div', { class: 'swatch-bar' });
-        left.append(ui.h('div', { class: 'wheel-box' }, canvas, bar));
+        const barLabel = ui.h('span', { class: 'swatch-label', text: t('label.rgb', rgbOf(s)) });
+        left.append(ui.h('div', { class: 'wheel-box' }, canvas, ui.h('div', { class: 'swatch-col' }, bar, barLabel)));
         const fields = [0, 1, 2].map(i => ui.numberField({ label: 'RGB'[i], min: 0, max: 255, value: to255(s.rgb[i]), oninput: v => { s.rgb[i] = v / 255; changed(false); } }));
         left.append(ui.h('div', { class: 'rgb-row' }, ...fields.map((f, i) => ui.h('span', { class: 'rgb-field' }, ui.h('span', { class: 'eyebrow', text: 'RGB'[i] }), f))));
         left.append(ui.actions(ui.button({ label: t('button.addCustomColor'), tone: 'fill', icon: 'plus', mlId: 'colors:add', onClick: () => app.emit('wiggyAddCustomColor', rgbOf(s)) })));
@@ -203,6 +208,7 @@
         function changed(fromWheel) {
             const c = rgbOf(s);
             bar.style.background = css(c);
+            barLabel.textContent = t('label.rgb', c);
             if (fromWheel) fields.forEach((f, i) => f.set([c.r, c.g, c.b][i]));
             draw(s, canvas);
             preview(c);

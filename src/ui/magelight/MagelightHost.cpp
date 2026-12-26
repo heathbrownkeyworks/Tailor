@@ -2,6 +2,7 @@
 #include "ui/magelight/HostPolicy.h"
 #include "ui/magelight/MagelightUI_API.h"
 #include "ui/TailorUI.h"
+#include "Preferences.h"
 #include "PreferenceStore.h"
 #include "Settings.h"
 #include "plugin.h"
@@ -10,7 +11,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
+#include <cmath>
 #include <filesystem>
+#include <format>
 #include <memory>
 #include <string>
 
@@ -175,6 +179,7 @@ namespace Tailor::Magelight
                 logger::info("MagelightHost: the pad is the page's in the {} style",
                     pad.style == MAGELIGHT_API::kGamepadStyleNavigation ? "navigation" : "keys");
         }
+        TailorUI::GetSingleton().SyncThemeToHost();
         logger::info("MagelightHost: using Magelight UI {} ({})", api->hostVersion, page);
     }
 
@@ -251,6 +256,69 @@ namespace Tailor::Magelight
         }
         _scrollStep = step;
         logger::info("MagelightHost: the wheel scrolls {} px a notch ({}x{} at {}%)", step, screen.width, screen.height, scale);
+    }
+
+    void MagelightHost::InvokeTheme(std::string_view themeId, bool fromLodestar, float lodestarScale)
+    {
+        if (!_magelight || !_view) return;
+        std::string clean;
+        clean.reserve(themeId.size());
+        for (unsigned char ch : themeId) {
+            if (std::isalnum(ch) || ch == '-' || ch == '_')
+                clean.push_back(static_cast<char>(std::tolower(ch)));
+        }
+        if (clean.empty()) clean = std::string(Tailor::kDefaultTheme);
+        const float safeScale = (std::isfinite(lodestarScale) && lodestarScale > 0.0f)
+            ? std::clamp(lodestarScale, 0.5f, 1.5f)
+            : 0.8f;
+        const auto js = std::format(
+            "window.tailorApplyTheme && window.tailorApplyTheme('{}', {}, {:.3f});",
+            clean, fromLodestar ? "true" : "false", safeScale);
+        _magelight->InvokeJS(_view, js.c_str());
+    }
+
+    void MagelightHost::ApplyCursorTint(std::string_view themeId)
+    {
+        using namespace MAGELIGHT_API;
+        if (!_magelight || !_view) return;
+        if (_magelight->hostVersionNumber < PackVersion(0, 31, 1) ||
+            _magelight->QueryCapability("cursortint") != 1)
+            return;
+        CursorTint tint{};
+        tint.size = sizeof(tint);
+        if (themeId == "regal") {
+            tint.lit   = 0xFFF3EDE2u;
+            tint.shade = 0xFF98A1AEu;
+            tint.ink   = 0xFF050506u;
+            tint.glow  = 0xFFCED6E2u;
+            tint.ibeam = 0xFFF6F1E8u;
+        } else if (themeId == "obsidian") {
+            tint.lit   = 0xFFFFFFFFu;
+            tint.shade = 0xFF8C8C8Cu;
+            tint.ink   = 0xFF000000u;
+            tint.glow  = 0xFFECEDEFu;
+            tint.ibeam = 0xFFFFFFFFu;
+        } else if (themeId == "frost") {
+            tint.lit   = 0xFFF4F8FCu;
+            tint.shade = 0xFF6FA8D6u;
+            tint.ink   = 0xFF06080Bu;
+            tint.glow  = 0xFFA9D4F5u;
+            tint.ibeam = 0xFFFFFFFFu;
+        } else if (themeId == "ostim") {
+            tint.lit   = 0xFFFFD8DFu;
+            tint.shade = 0xFF779ECBu;
+            tint.ink   = 0xFF09080Du;
+            tint.glow  = 0xFFFFB6C1u;
+            tint.ibeam = 0xFFFFF6F8u;
+        } else {
+            // Default "skyrim" (Lodestar) palette.
+            tint.lit   = 0xFFEEF3F9u;
+            tint.shade = 0xFF6FA8D6u;
+            tint.ink   = 0xFF07080Au;
+            tint.glow  = 0xFFA9D4F5u;
+            tint.ibeam = 0xFFFFFFFFu;
+        }
+        _magelight->SetViewCursorTint(_view, &tint);
     }
 
     void MagelightHost::RequestClose()
@@ -346,6 +414,9 @@ namespace Tailor::Magelight
             else RequestClose();
         };
         switch (event->type) {
+        case Event::ViewDomReady:
+            TailorUI::GetSingleton().SyncThemeToHost();
+            break;
         case Event::UIModeEntered:
             if (!_desired) {
                 // An entry that lands after Tailor closed is given back, and the view it showed is hidden again:

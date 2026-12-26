@@ -245,7 +245,7 @@
             menu.append(body);
             render(true);
             // Placed under the trigger in stage pixels; placed again whenever the stage refits. As wide as its widest
-            // option, so every name reads whole, never narrower than the trigger or the page's
+            // option, so every name reads whole (Heath, 2026-11-05), never narrower than the trigger or the page's
             // width, and never past the stage: a menu that would cross the right edge moves left instead.
             const place = () => {
                 const r = stageRect(trigger);
@@ -280,12 +280,61 @@
         return trigger;
     }
 
+    // ── Panels ───────────────────────────────────────────────────────────
+    // Keeps one persistent <ls-panel> inside a work zone and returns its body.
+    // Falls back to the host element before lodestar-ui.js upgrades the custom element.
+    function panelBody(zone) {
+        let panel = zone.querySelector(':scope > ls-panel');
+        if (!panel) {
+            panel = document.createElement('ls-panel');
+            panel.className = 'tl-panel';
+            panel.setAttribute('tone', 'plate');
+            panel.setAttribute('lift', 'false');
+            panel.setAttribute('flush', '');
+            zone.replaceChildren(panel);
+        }
+        return panel.body || panel;
+    }
+
     // ── Small things ─────────────────────────────────────────────────────
     function switchDiamond(o) {
-        const sw = h('button', { type: 'button', class: 'switch' + (o.on ? ' on' : '') + (o.cls ? ' ' + o.cls : ''), role: 'switch', 'aria-checked': o.on ? 'true' : 'false', disabled: !!o.disabled, title: o.title, 'data-ml-id': o.mlId },
-            h('i', { class: 'd' }), o.label ? h('span', { text: o.label }) : null);
-        sw.set = on => { sw.classList.toggle('on', on); sw.setAttribute('aria-checked', on ? 'true' : 'false'); };
-        sw.addEventListener('click', () => { sound('click'); if (o.onToggle) o.onToggle(!sw.classList.contains('on')); });
+        const sw = document.createElement('ls-toggle');
+        const on = !!o.on;
+        sw.className = 'tl-toggle' + (on ? ' on' : '') + (o.cls ? ' ' + o.cls : '');
+        sw.checked = on;
+        if (on) sw.setAttribute('checked', '');
+        sw.disabled = !!o.disabled;
+        sw.label = o.label || '';
+        sw.setAttribute('aria-checked', on ? 'true' : 'false');
+        sw.dataset.checked = on ? 'true' : 'false';
+        if (o.title) sw.dataset.tip = o.title;
+        if (o.mlId) sw.setAttribute('data-ml-id', o.mlId);
+        sw.set = v => {
+            const next = !!v;
+            sw.checked = next;
+            if (next) sw.setAttribute('checked', ''); else sw.removeAttribute('checked');
+            sw.classList.toggle('on', next);
+            sw.setAttribute('aria-checked', next ? 'true' : 'false');
+            sw.dataset.checked = next ? 'true' : 'false';
+        };
+        sw.click = function () {
+            const inner = sw.querySelector('[role="switch"]');
+            if (inner) inner.click();
+            else HTMLElement.prototype.click.call(sw);
+        };
+        sw.focus = function (opts) {
+            const inner = sw.querySelector('[role="switch"]');
+            if (inner) inner.focus(opts);
+            else HTMLElement.prototype.focus.call(sw, opts);
+        };
+        sw.addEventListener('change', e => {
+            sound('click');
+            const v = !!(e.detail && e.detail.checked);
+            sw.classList.toggle('on', v);
+            sw.setAttribute('aria-checked', v ? 'true' : 'false');
+            sw.dataset.checked = v ? 'true' : 'false';
+            if (o.onToggle) o.onToggle(v);
+        });
         return sw;
     }
     const chip = (text, tint) => h('span', { class: 'chip' + (tint ? ' tint-' + tint : ''), text });
@@ -317,7 +366,7 @@
     // items: { glyph: 'A' | ['LB','RB'], icon (a glyph name, drawn only when no key cap shows), label, onClick, danger, disabled }
     function prompts(items, o) {
         const bar = document.getElementById('prompts');
-        bar.replaceChildren();
+        bar.replaceChildren(h('i', { class: 'prompts-pip', 'aria-hidden': 'true' }));
         for (const p of items) {
             if (!p) continue;
             const glyphs = [].concat(p.glyph).filter(g => g !== null && g !== undefined && g !== '');
@@ -333,7 +382,9 @@
     function toast(text, kind, o) {
         const box = document.getElementById('toasts');
         box.replaceChildren();
-        const el = h('div', { class: 'toast' + (kind === 'danger' ? ' is-danger' : ''), text });
+        const el = h('div', { class: 'toast' + (kind === 'danger' ? ' is-danger' : '') },
+            h('i', { class: 'tl-toast-mark', 'aria-hidden': 'true' }),
+            h('span', { class: 'tl-toast-text', text }));
         box.append(el);
         requestAnimationFrame(() => el.classList.add('show'));
         clearTimeout(toastTimer);
@@ -371,13 +422,15 @@
                 else if (returnId) T.app.restoreFocus(returnId);
                 resolve(value);
             };
-            const { card, initialFocus } = build(close);
+            const { card: built, initialFocus } = build(close);
             activeClose = close;
-            host.append(card);
-            // The dialog takes the pad while it is open.
-            leaveNav = T.pad ? T.pad.scope(card, { initialFocus: initialFocus || card.querySelector('button'), onBack: () => close(null) }) : null;
+            host.append(built);
+            const cardOf = () => built.matches && built.matches('ls-dialog') ? (built.querySelector('[role="dialog"]') || built) : built;
+            // Attach the pad scope at once so B/Escape always close immediately; move focus once Svelte mounts <ls-dialog>.
+            leaveNav = T.pad ? T.pad.scope(built, { initialFocus: () => (initialFocus && initialFocus.isConnected ? initialFocus : cardOf().querySelector('button')), onBack: () => close(null) }) : null;
             const trap = e => {
                 if (e.key === 'Tab') {
+                    const card = cardOf();
                     const f = [...card.querySelectorAll('button:not(:disabled), input:not(:disabled)')];
                     if (!f.length) return;
                     const i = f.indexOf(document.activeElement);
@@ -386,8 +439,28 @@
                 } else if (e.key === 'Escape') { e.stopPropagation(); e.preventDefault(); close(null); }
             };
             document.addEventListener('keydown', trap, true);
-            (initialFocus || card.querySelector('button')).focus();
+            const focusFirst = () => {
+                if (done) return;
+                const first = (initialFocus && initialFocus.isConnected ? initialFocus : cardOf().querySelector('button'));
+                if (first && first.isConnected) first.focus();
+            };
+            if (initialFocus && initialFocus.isConnected) focusFirst();
+            else Promise.resolve().then(() => Promise.resolve().then(focusFirst));
         });
+    }
+    function makeDialog(o) {
+        const dialog = document.createElement('ls-dialog');
+        dialog.className = 'tl-dialog';
+        dialog.setAttribute('open', '');
+        dialog.open = true;
+        dialog.setAttribute('buttons', '[]');
+        dialog.buttons = [];
+        const width = o.width || 500;
+        dialog.setAttribute('width', String(width));
+        dialog.width = width;
+        if (o.title) { dialog.setAttribute('heading', o.title); dialog.heading = o.title; }
+        if (o.eyebrow) { dialog.setAttribute('kicker', o.eyebrow); dialog.kicker = o.eyebrow; }
+        return dialog;
     }
     // o: { eyebrow, title, message, accept, cancel (its label; Cancel by default), danger (default true) } → Promise<boolean>
     function confirm(o) {
@@ -396,16 +469,20 @@
             // A destructive confirm is a coral outline; a committing one carries the copper gradient.
             const accept = button({ label: o.accept || t('button.confirm'), tone: danger ? 'danger-outline' : 'gradient', onClick: () => close(true) });
             const cancel = button({ label: o.cancel || t('button.cancel'), onClick: () => close(false) });
-            const card = h('div', { class: 'modal-card', role: 'dialog', 'aria-modal': 'true' },
-                h('div', { class: 'eyebrow ' + (danger ? 'tone-danger' : 'tone-primary'), text: o.eyebrow || t('confirm.eyebrow') }),
-                h('h2', { text: o.title }), o.message ? h('p', { text: o.message }) : null, actions(accept, cancel));
-            return { card, initialFocus: cancel };
+            const dialog = makeDialog({ eyebrow: o.eyebrow || t('confirm.eyebrow'), title: o.title, width: 500 });
+            if (danger) dialog.classList.add('is-danger');
+            const body = dialog.body || dialog;
+            if (o.message) body.append(h('p', { class: 'tl-dialog-msg', text: o.message }));
+            const btns = actions(accept, cancel);
+            btns.classList.add('tl-dialog-actions');
+            body.append(btns);
+            return { card: dialog, initialFocus: cancel };
         });
     }
     // o: { eyebrow, title, message, placeholder, value, validate(value) → error | '', accept } → Promise<string | null>
     function prompt(o) {
         return openModal(close => {
-            const error = h('p', { class: 'error', hidden: true });
+            const error = h('p', { class: 'error tl-dialog-error', hidden: true });
             const input = h('input', { type: 'text', value: o.value || '', placeholder: o.placeholder || '', spellcheck: 'false', autocomplete: 'off', 'aria-label': o.title });
             let touched = false;
             const accept = button({ label: o.accept || t('button.save'), tone: 'gradient', onClick: submit });
@@ -418,19 +495,23 @@
             function submit() { touched = true; if (check(true)) close(input.value); }
             input.addEventListener('input', () => { touched = true; check(true); });
             input.addEventListener('keydown', e => { if (e.key === 'Enter') { submit(); e.preventDefault(); } });
-            const card = h('div', { class: 'modal-card', role: 'dialog', 'aria-modal': 'true' },
-                h('div', { class: 'eyebrow', text: o.eyebrow || '' }), h('h2', { text: o.title }), o.message ? h('p', { text: o.message }) : null,
-                h('label', { class: 'field' }, input), error, actions(accept, button({ label: t('button.cancel'), onClick: () => close(null) })));
+            const dialog = makeDialog({ eyebrow: o.eyebrow || '', title: o.title, width: 520 });
+            const body = dialog.body || dialog;
+            if (o.message) body.append(h('p', { class: 'tl-dialog-msg', text: o.message }));
+            const btns = actions(accept, button({ label: t('button.cancel'), onClick: () => close(null) }));
+            btns.classList.add('tl-dialog-actions');
+            body.append(h('label', { class: 'field tl-dialog-field' }, input), error, btns);
             check(false);
-            return { card, initialFocus: input };
+            return { card: dialog, initialFocus: input };
         });
     }
     const modalOpen = () => !document.getElementById('modal').hidden;
 
     const help = text => h('button', { type: 'button', class: 'help', title: text, 'aria-label': t('button.help'), text: '?' });
     // The card's header bar: the target's art and the name, which has the whole row (the sex is the card's first
-    // fact and the target switch is in the strip). o: { name, art }
+    // fact and the target switch is in the strip; Heath, 2026-11-04). o: { name, art }
     const nameplate = o => h('div', { class: 'nameplate' },
+        h('i', { class: 'tl-pip', 'aria-hidden': 'true' }),
         h('div', { class: 'nameplate-row' }, o.art || null, h('span', { class: 'name', text: o.name, title: o.name })));
     // The card's name is 30 px when its row has the room and smaller, down to 16 px, when it does not, so a long name
     // shrinks before the ellipsis cuts it. app.render runs this after each page renders; every fit runs it again,
@@ -456,7 +537,7 @@
         if (elapsed > 0) el.style.animationDelay = -Math.round(elapsed) + 'ms';
     }
     const sub = text => h('div', { class: 'sub', text });
-    const eyebrow = (text, meta) => h('div', { class: 'eyebrow-line' }, h('span', { class: 'eyebrow', text }), meta ? h('span', { class: 'meta', text: meta }) : null);
+    const eyebrow = (text, meta) => h('div', { class: 'eyebrow-line' }, h('i', { class: 'tl-pip', 'aria-hidden': 'true' }), h('span', { class: 'eyebrow', text }), meta ? h('span', { class: 'meta', text: meta }) : null);
     // An empty state: the text, with its painted illustration above it when the page has one.
     const empty = (text, artKey) => artKey
         ? h('div', { class: 'empty-state' }, T.icons.empty(artKey), h('p', { class: 'empty', text }))
@@ -470,6 +551,6 @@
     window.addEventListener('keydown', e => { if (['Tab', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Enter', ' '].includes(e.key)) document.documentElement.classList.add('keyboard-nav'); }, true);
     document.addEventListener('mousedown', () => document.documentElement.classList.remove('keyboard-nav'), true);
 
-    T.ui = { h, el, icon, sound, stageRect, row, list, tile, field, nameField, numberField, select, closeMenu, menuOpen: () => !!openMenu,
+    T.ui = { h, el, icon, sound, stageRect, panelBody, row, list, tile, field, nameField, numberField, select, closeMenu, menuOpen: () => !!openMenu,
         switchDiamond, chip, sexTag, rating, button, actions, prompts, toast, clearToast, confirm, prompt, modalOpen, closeModal, help, nameplate, fitNames, hold, RISE_MS, sub, eyebrow, empty };
 })();

@@ -1,12 +1,14 @@
 <!DOCTYPE html>
-<html lang="en" data-ml-tooltip="off">
+<html lang="en" data-theme="skyrim" data-ml-tooltip="off">
 <head>
 <meta charset="utf-8">
 <title>Tailor</title>
+<link rel="stylesheet" href="lodestar-kit/lodestar-ui.css">
 <link rel="stylesheet" href="css/base.css">
 <link rel="stylesheet" href="css/components.css">
 <link rel="stylesheet" href="css/pages.css">
 <link rel="stylesheet" href="css/condensed.css">
+<script type="module" src="lodestar-kit/lodestar-ui.js"></script>
 <script>
 // Page flags. ?shots freezes motion for screenshots; ?audit reports script
 // errors, overflow past the stage and controls a keyboard cannot reach on
@@ -31,7 +33,7 @@
             var bad = 0;
             document.querySelectorAll('.row, .tab, .page, [data-action], .prompt, .switch, .swatch').forEach(function (el) {
                 var tag = el.tagName;
-                if (tag === 'BUTTON' || tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || (tag === 'A' && el.hasAttribute('href')) || el.hasAttribute('tabindex')) return;
+                if (tag === 'BUTTON' || tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || tag === 'LS-TOGGLE' || tag === 'LS-THEME-SELECT' || tag === 'LS-BUTTON' || (tag === 'A' && el.hasAttribute('href')) || el.hasAttribute('tabindex')) return;
                 bad++;
             });
             html.dataset.structure = String(bad);
@@ -56,7 +58,8 @@
     <div class="world" data-mock></div>
     <img class="npc" data-mock alt="" src="data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==">
     <div class="scrim"></div>
-    <div id="ambient" class="ambient" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+    <div class="tl-aura" aria-hidden="true"></div>
+    <div id="ambient" class="tl-snow ambient" aria-hidden="true"><div class="tl-snow-fall"></div></div>
     <header id="strip" class="strip" role="tablist"></header>
     <section id="work-left" class="work work-left"></section>
     <div id="stage-clear" class="stage-clear"></div>

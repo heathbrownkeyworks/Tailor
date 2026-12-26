@@ -38,9 +38,9 @@ void PreferenceStore::Load()
     std::vector<std::string> ignored;
     _preferences = Tailor::ParsePreferences(text.str(), ignored);
     for (const auto& name : ignored) logger::warn("Preferences: '{}' could not be read; it is off", name);
-    logger::info("Preferences: disableFavorite={}, hideWeapons={}, hideHelmets={}, performanceMode={}, uiScale={}",
+    logger::info("Preferences: disableFavorite={}, hideWeapons={}, hideHelmets={}, performanceMode={}, uiScale={}, theme={}",
         _preferences.disableFavorite, _preferences.hideWeapons, _preferences.hideHelmets, _preferences.performanceMode,
-        _preferences.uiScale);
+        _preferences.uiScale, _preferences.theme);
 }
 
 Tailor::Preferences PreferenceStore::Get() const
@@ -76,6 +76,23 @@ bool PreferenceStore::SetScale(int percent)
     if (!Write(preferences)) return false;
     _preferences = preferences;
     logger::info("Preferences: uiScale is now {}", preferences.uiScale);
+    return true;
+}
+
+bool PreferenceStore::SetTheme(std::string_view theme)
+{
+    if (!Tailor::IsValidTheme(theme)) {
+        logger::warn("Preferences: invalid theme '{}'", theme);
+        return false;
+    }
+    std::scoped_lock lock(_mutex);
+    if (_preferences.theme == theme) return true;
+    auto preferences = _preferences;
+    preferences.theme = std::string(theme);
+    // A theme that could not be saved stays as it was, as the page still shows it.
+    if (!Write(preferences)) return false;
+    _preferences = preferences;
+    logger::info("Preferences: theme is now {}", preferences.theme);
     return true;
 }
 

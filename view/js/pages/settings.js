@@ -55,37 +55,73 @@
     }
     // The opening chord: Shift or Alt, and the key the box takes once clicked. The plugin decides and answers on
     // tailorSetHotkeyResult; the row shows a new key only when tailorSetSettings brings it.
-    let armed = null, armedModifier = '';
-    function onKey(e) {
-        if (!armed || app.state.page !== 'settings' || !app.state.hotkeyArmed) { disarm(); return; }
-        if (e.keyCode === 16 || e.keyCode === 17 || e.keyCode === 18) return;
-        e.preventDefault(); e.stopImmediatePropagation();
+    let armed = null, armedModifier = '', pendingModifier = '';
+    const allowedKey = c => (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || (c >= 112 && c <= 123);
+    function onFocusLost() {
+        if (!armed) return;
         disarm();
-        const live = (T.bridge.get('tailorSetSettings') || {}).hotkey;
-        if (e.keyCode !== 27) app.emit('tailorSetHotkey', { modifier: (live && live.modifier) || armedModifier, keyCode: e.keyCode });
         app.render();
     }
-    function arm(modifier) {
-        if (armed) { if (app.state.hotkeyArmed) return; disarm(); }
-        armed = onKey; armedModifier = modifier;
+    function onVisibilityChange() {
+        if (document.hidden) onFocusLost();
+    }
+    function onKey(e) {
+        if (!armed || app.state.page !== 'settings' || !app.state.hotkeyArmed) { disarm(); return; }
+        if (ui.menuOpen() || ui.modalOpen()) return;
+        if (e.repeat || e.keyCode === 16 || e.keyCode === 17 || e.keyCode === 18 || e.keyCode === 91 || e.keyCode === 92) return;
+        e.preventDefault(); e.stopImmediatePropagation();
+        const mod = armedModifier;
+        disarm();
+        const live = (T.bridge.get('tailorSetSettings') || {}).hotkey;
+        const chosenMod = (mod === 'shift' || mod === 'alt') ? mod : (live && live.modifier);
+        if (e.keyCode !== 27) app.emit('tailorSetHotkey', { modifier: chosenMod, keyCode: e.keyCode });
+        app.render();
+    }
+    function arm(modifier, keepError) {
+        if (armed) { if (app.state.hotkeyArmed && armedModifier === modifier) return; disarm(); }
+        armed = onKey; armedModifier = modifier; pendingModifier = '';
         window.addEventListener('keydown', onKey, { capture: true });
-        app.setState({ hotkeyArmed: true, hotkeyError: null });
+        window.addEventListener('blur', onFocusLost);
+        document.addEventListener('visibilitychange', onVisibilityChange);
+        app.setState(keepError ? { hotkeyArmed: true } : { hotkeyArmed: true, hotkeyError: null });
         app.render();
     }
     function disarm() {
         window.removeEventListener('keydown', onKey, { capture: true });
+        window.removeEventListener('blur', onFocusLost);
+        document.removeEventListener('visibilitychange', onVisibilityChange);
         armed = null;
+        armedModifier = '';
         app.setState({ hotkeyArmed: false });
     }
+    if (T.bridge && T.bridge.on) {
+        T.bridge.on('tailorSetHotkeyResult', data => {
+            const mod = pendingModifier;
+            pendingModifier = '';
+            if (!data || data.ok || app.state.page !== 'settings') return;
+            if (mod === 'shift' || mod === 'alt') arm(mod, true);
+        });
+    }
     function hotkeyRow(hotkey, s) {
-        const choosable = hotkey.modifier === 'shift' || hotkey.modifier === 'alt';
-        const chooser = ui.select({ label: t('settings.hotkey.modifier.' + (hotkey.modifier || 'other')), mlId: 'hotkey:modifier',
-            options: ['shift', 'alt'].map(value => ({ value, label: t('settings.hotkey.modifier.' + value), selected: hotkey.modifier === value })),
-            onChange: v => { if (armed) disarm(); app.emit('tailorSetHotkey', { modifier: v, keyCode: hotkey.keyCode }); } });
-        const key = ui.h('button', { type: 'button', class: 'hotkey-key' + (s.hotkeyArmed ? ' is-armed' : ''), 'data-ml-id': 'hotkey:key', text: s.hotkeyArmed ? t('settings.hotkey.press') : hotkey.key,
-            disabled: hotkey.modifier !== 'shift' && hotkey.modifier !== 'alt', onclick: () => arm(hotkey.modifier) });
-        const reset = ui.button({ label: t('button.default'), cls: 'sm', mlId: 'hotkey:default', disabled: hotkey.modifier === 'shift' && hotkey.keyCode === 88, onClick: () => { if (armed) disarm(); app.emit('tailorSetHotkey', { modifier: 'shift', keyCode: 88 }); } });
-        const detail = s.hotkeyArmed ? t('settings.hotkey.detailArmed', { key: hotkey.key })
+        const disabled = 'disabled' in hotkey ? !!hotkey.disabled : !hotkey.keyCode;
+        const activeModifier = (s.hotkeyArmed && (armedModifier === 'shift' || armedModifier === 'alt'))
+            ? armedModifier
+            : (disabled ? 'none' : (hotkey.modifier || 'other'));
+        const choosable = !disabled && (hotkey.modifier === 'shift' || hotkey.modifier === 'alt');
+        const chooser = ui.select({ label: t('settings.hotkey.modifier.' + activeModifier), mlId: 'hotkey:modifier',
+            options: ['shift', 'alt'].map(value => ({ value, label: t('settings.hotkey.modifier.' + value), selected: activeModifier === value })),
+            onChange: v => {
+                if (armed) disarm();
+                if (disabled || !allowedKey(hotkey.keyCode)) { arm(v); return; }
+                pendingModifier = !choosable ? v : '';
+                app.emit('tailorSetHotkey', { modifier: v, keyCode: hotkey.keyCode });
+            } });
+        const key = ui.h('button', { type: 'button', class: 'hotkey-key' + (s.hotkeyArmed ? ' is-armed' : ''), 'data-ml-id': 'hotkey:key', text: s.hotkeyArmed ? t('settings.hotkey.press') : (disabled ? t('settings.hotkey.modifier.none') : hotkey.key),
+            disabled: !choosable && !s.hotkeyArmed, onclick: () => arm(activeModifier) });
+        const off = ui.button({ label: t('settings.off'), cls: 'sm', mlId: 'hotkey:off', disabled, onClick: () => { pendingModifier = ''; if (armed) disarm(); app.emit('tailorSetHotkey', { modifier: 'none', keyCode: 0 }); } });
+        const reset = ui.button({ label: t('button.default'), cls: 'sm', mlId: 'hotkey:default', disabled: !disabled && hotkey.modifier === 'shift' && hotkey.keyCode === 88, onClick: () => { pendingModifier = ''; if (armed) disarm(); app.emit('tailorSetHotkey', { modifier: 'shift', keyCode: 88 }); } });
+        const detail = s.hotkeyArmed ? t('settings.hotkey.detailArmed', { key: disabled ? t('settings.hotkey.modifier.none') : hotkey.key })
+            : disabled ? t('settings.hotkey.detailOff')
             : !choosable ? t('settings.hotkey.detailOther')
             : t('settings.hotkey.detail', { chord: t('settings.hotkey.chord', { modifier: t('settings.hotkey.modifier.' + hotkey.modifier), key: hotkey.key }) });
         const error = s.hotkeyError;
@@ -93,7 +129,7 @@
             ui.h('div', { class: 'setting-text' }, ui.h('b', { text: t('settings.hotkey.label') }), ui.h('span', { text: detail }),
                 error ? ui.h('span', { class: 'refusal', text: t('settings.hotkey.' + error.reason, { key: error.key, action: error.usedBy }) }) : null),
             ui.help(t('settings.hotkey.help')),
-            ui.h('div', { class: 'hotkey-control' }, chooser, ui.h('span', { class: 'hotkey-plus', text: '+' }), key, reset));
+            ui.h('div', { class: 'hotkey-control' }, chooser, ui.h('span', { class: 'hotkey-plus', text: '+' }), key, off, reset));
     }
     function render(s, B, zones) {
         const left = zones.left;
@@ -112,9 +148,9 @@
     app.registerPage('settings', {
         layout: 'wide',
         render(s, B, zones) { zones.right.replaceChildren(); render(s, B, zones); },
-        enter() { if (armed) disarm(); },
-        leave() { if (armed) disarm(); },
-        back() { if (armed) { disarm(); app.render(); return true; } return false; },
+        enter() { pendingModifier = ''; if (armed) disarm(); },
+        leave() { pendingModifier = ''; if (armed) disarm(); },
+        back() { pendingModifier = ''; if (armed) { disarm(); app.render(); return true; } return false; },
         prompts() {
             return [
                 { action: 'accept', label: t('prompt.select'), onClick: () => { const a = document.activeElement; if (a && (a.classList.contains('switch') || a.classList.contains('tl-toggle') || a.getAttribute('role') === 'switch')) a.click(); } },

@@ -161,7 +161,7 @@
         left.append(ui.actions(ui.button({ label: t('button.deleteSelected'), tone: 'danger', disabled: s.selectedColor < 0, onClick: () => deleteSelected(s, saved) })));
 
         wheel = canvas;
-        let drag = 0, moveRaf = 0, pendingEvent = null;
+        let drag = 0, moveRaf = 0, pendingEvent = null, activePointerId = null;
         const point = e => { const rect = canvas.getBoundingClientRect(); return [(e.clientX - rect.left) / rect.width * SIZE - SIZE / 2, (e.clientY - rect.top) / rect.height * SIZE - SIZE / 2]; };
         const move = e => {
             const [dx, dy] = point(e);
@@ -173,6 +173,18 @@
             s.rgb = hsvToRgb(h, sat, val); s.colorHue = h; s.colorSaturation = sat;
             changed(true);
         };
+        const releaseCapture = () => {
+            if (activePointerId !== null && canvas.hasPointerCapture && canvas.hasPointerCapture(activePointerId)) {
+                try { canvas.releasePointerCapture(activePointerId); } catch (_) {}
+            }
+            activePointerId = null;
+        };
+        const cancelDrag = () => {
+            if (moveRaf) { cancelAnimationFrame(moveRaf); moveRaf = 0; }
+            pendingEvent = null;
+            drag = 0;
+            releaseCapture();
+        };
         const stopDrag = () => {
             if (moveRaf) { cancelAnimationFrame(moveRaf); moveRaf = 0; }
             if (drag && pendingEvent) {
@@ -181,17 +193,22 @@
             }
             pendingEvent = null;
             drag = 0;
+            releaseCapture();
         };
+        cancelWheelDrag = cancelDrag;
         canvas.addEventListener('pointerdown', e => {
+            if (e.button !== 0) return;
             const [dx, dy] = point(e);
             drag = Math.hypot(dx, dy) >= 96 ? 1 : Math.abs(dx) <= HALF && Math.abs(dy) <= HALF ? 2 : 0;
             if (!drag) return;
             if (moveRaf) { cancelAnimationFrame(moveRaf); moveRaf = 0; }
             pendingEvent = null;
+            activePointerId = e.pointerId;
             canvas.setPointerCapture(e.pointerId); move(e); e.preventDefault();
         });
         canvas.addEventListener('pointermove', e => {
             if (!drag) return;
+            if (typeof e.buttons === 'number' && (e.buttons & 1) === 0) { cancelDrag(); return; }
             pendingEvent = e;
             if (!moveRaf) {
                 moveRaf = requestAnimationFrame(() => {
@@ -203,8 +220,8 @@
             }
         });
         canvas.addEventListener('pointerup', stopDrag);
-        canvas.addEventListener('pointercancel', stopDrag);
-        canvas.addEventListener('lostpointercapture', stopDrag);
+        canvas.addEventListener('pointercancel', cancelDrag);
+        canvas.addEventListener('lostpointercapture', cancelDrag);
         function changed(fromWheel) {
             const c = rgbOf(s);
             bar.style.background = css(c);
@@ -218,6 +235,9 @@
         bar.style.background = css(rgbOf(s));
         draw(s, canvas);
     }
+    let cancelWheelDrag = () => {};
+    for (const ev of ['pointerup', 'pointercancel', 'blur']) window.addEventListener(ev, () => cancelWheelDrag());
+    document.addEventListener('visibilitychange', () => { if (document.hidden) cancelWheelDrag(); });
     // The live colour goes to the target only when it changed (wiggyApplyHairColor previews it until the editor closes).
     const keyOf = c => `${c.r},${c.g},${c.b}`;
     function preview(c) { const key = keyOf(c); if (key !== lastApplied) { lastApplied = key; app.emit('wiggyApplyHairColor', c); } }
@@ -231,7 +251,7 @@
     app.registerPage('customcolors', {
         layout: 'wide',
         render(s, B, zones) { zones.right.replaceChildren(); renderCustom(s, B, zones); },
-        leave() { wheel = null; lastApplied = ''; },
+        leave() { cancelWheelDrag(); cancelWheelDrag = () => {}; wheel = null; lastApplied = ''; },
         prompts(s) {
             return [
                 // A (Enter) presses the focused control; Add is Y's, which the pad runs as this prompt's click.

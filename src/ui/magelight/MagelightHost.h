@@ -34,10 +34,10 @@ namespace Tailor::Magelight
         void ApplyScrollStep();
         void InvokeTheme(std::string_view themeId, bool fromLodestar, float lodestarScale);
         void ApplyCursorTint(std::string_view themeId);
-        // Our view holds UI mode and the game window is in the foreground.
+        // Our view holds UI mode and no pausing engine menu is open over it.
         [[nodiscard]] bool HasFocus() const;
-        // Why HasFocus() is false, for the log: no UI mode on our view yet, the game paused by a menu (named), or the
-        // game window out of the foreground. Empty while it holds focus.
+        // Why HasFocus() is false, for the log: no UI mode on our view yet, or the game paused by a menu (named).
+        // Empty while it holds focus.
         [[nodiscard]] std::string FocusProblem() const;
         void Publish(std::string topic, nlohmann::json value);
 
@@ -48,6 +48,7 @@ namespace Tailor::Magelight
         static void OnListener(std::uint64_t view, const char* argument, void* user);
         static void RunCommand(void* user);
         static void OnHostEvent(const MAGELIGHT_API::EventData* event, void* user);
+        static void OnLauncherOpen(std::uint64_t view, void* user);
         void OnEvent(const MAGELIGHT_API::EventData* event);
 
         const MAGELIGHT_API::MagelightApi4* _magelight = nullptr;
@@ -61,6 +62,5 @@ namespace Tailor::Magelight
         std::atomic<std::uint64_t> _generation{0};
         RE::GPtr<RE::GFxMovieView> _hud;
         bool _hudVisible = false;
-        mutable void* _window = nullptr;  // the game window, taken once from the renderer
     };
 }

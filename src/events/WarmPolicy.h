@@ -51,7 +51,7 @@ namespace Tailor::Situations
     {
         const bool sameSituation = cached && *cached == situation;
         if (sameSituation && outfitOn) {
-            return {false, false, situation == Situation::Warm && hasWigSituations && wigStepDue};
+            return {false, false, hasWigSituations && wigStepDue};
         }
         const bool warmFlip = cached && !sameSituation && (*cached == Situation::Warm || situation == Situation::Warm);
         const bool homeTownFlip = cached && !sameSituation &&

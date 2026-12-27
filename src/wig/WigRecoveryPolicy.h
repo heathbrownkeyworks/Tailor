@@ -30,7 +30,12 @@ namespace Tailor::Wigs
             }
             ~Change()
             {
-                if (--_policy._changes.at(_actorId) == 0) _policy._changes.erase(_actorId);
+                try {
+                    if (const auto it = _policy._changes.find(_actorId); it != _policy._changes.end()) {
+                        if (--it->second == 0) _policy._changes.erase(it);
+                    }
+                } catch (...) {
+                }
             }
             Change(const Change&) = delete;
             Change& operator=(const Change&) = delete;
@@ -63,6 +68,11 @@ namespace Tailor::Wigs
             if (_changes.contains(actorId)) return "Tailor changing wig";
             if (_pending.contains(actorId)) return "recovery already pending";
             return nullptr;
+        }
+
+        bool HasPending(std::uint32_t actorId) const
+        {
+            return _enabled && _pending.contains(actorId);
         }
 
         bool IsCurrent(const Request& request) const

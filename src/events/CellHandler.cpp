@@ -14,9 +14,12 @@
 
 #include <atomic>
 #include <chrono>
+#include <exception>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <unordered_set>
+#include <utility>
 
 namespace
 {
@@ -52,15 +55,21 @@ namespace
             std::chrono::steady_clock::now().time_since_epoch()).count();
     }
 
-    void FinishOutfitTask(RE::ActorHandle actorHandle)
+    void FinishOutfitTask(RE::ActorHandle actorHandle, std::uint64_t generation)
     {
         std::lock_guard lock(sPendingOutfitMutex);
+        if (generation != sOutfitTaskGeneration.load()) {
+            return;
+        }
         sPendingOutfitHandles.erase(actorHandle.native_handle());
     }
 
-    void FinishWigTask(RE::ActorHandle actorHandle)
+    void FinishWigTask(RE::ActorHandle actorHandle, std::uint64_t generation)
     {
         std::lock_guard lock(sPendingOutfitMutex);
+        if (generation != sOutfitTaskGeneration.load()) {
+            return;
+        }
         sPendingWigHandles.erase(actorHandle.native_handle());
     }
 
@@ -68,6 +77,70 @@ namespace
     {
         std::lock_guard lock(sPendingOutfitMutex);
         return sPendingOutfitHandles.contains(actorHandle.native_handle());
+    }
+
+    bool IsUnsafeRestoreMenuOpen()
+    {
+        auto* ui = RE::UI::GetSingleton();
+        return ui && (
+            ui->IsMenuOpen(RE::LoadingMenu::MENU_NAME) ||
+            ui->IsMenuOpen(RE::MainMenu::MENU_NAME) ||
+            ui->IsMenuOpen(RE::RaceSexMenu::MENU_NAME));
+    }
+
+    struct PendingHandleGuard
+    {
+        RE::ActorHandle handle;
+        std::uint64_t generation{0};
+        bool isWig;
+        std::atomic_bool active{false};
+
+        PendingHandleGuard(RE::ActorHandle a_handle, bool a_isWig)
+            : handle(a_handle), isWig(a_isWig)
+        {}
+
+        ~PendingHandleGuard()
+        {
+            if (!active.load(std::memory_order_acquire)) {
+                return;
+            }
+            try {
+                if (isWig) {
+                    FinishWigTask(handle, generation);
+                } else {
+                    FinishOutfitTask(handle, generation);
+                }
+            } catch (...) {
+            }
+        }
+    };
+
+    void DispatchCellTask(int32_t delayMs, std::function<void()> task)
+    {
+        if (delayMs > 0) {
+            Tailor::Delayed::AddTask(std::chrono::milliseconds(delayMs), std::move(task));
+            return;
+        }
+
+        auto* taskInterface = SKSE::GetTaskInterface();
+        if (!taskInterface) {
+            return;
+        }
+        try {
+            taskInterface->AddTask([task = std::move(task)]() mutable {
+                try {
+                    if (task) task();
+                } catch (const std::exception& e) {
+                    logger::error("CellHandler: uncaught exception in task: {}", e.what());
+                } catch (...) {
+                    logger::error("CellHandler: unknown exception in task");
+                }
+            });
+        } catch (const std::exception& e) {
+            logger::error("CellHandler: failed to queue task: {}", e.what());
+        } catch (...) {
+            logger::error("CellHandler: unknown error queueing task");
+        }
     }
 
     std::optional<int32_t> PostLoadSettleDelayMs(int32_t extraOffsetMs = 0)
@@ -105,7 +178,8 @@ namespace
         int32_t attempt,
         int32_t delayMs,
         std::uint64_t generation,
-        bool waitForPostLoadSettle);
+        bool waitForPostLoadSettle,
+        std::shared_ptr<PendingHandleGuard> guard);
 
     bool DoOutfitReEquip(RE::Actor* actor, int32_t attempt)
     {
@@ -203,79 +277,91 @@ namespace
         int32_t attempt,
         int32_t delayMs,
         std::uint64_t generation,
-        bool waitForPostLoadSettle)
+        bool waitForPostLoadSettle,
+        std::shared_ptr<PendingHandleGuard> guard)
     {
-        auto schedule = [actorHandle, attempt, generation, waitForPostLoadSettle]() {
-            if (generation != sOutfitTaskGeneration.load()) return;
+        auto schedule = [actorHandle, attempt, generation, waitForPostLoadSettle, guard = std::move(guard)]() mutable {
+            if (generation != sOutfitTaskGeneration.load()) {
+                guard->active.store(false, std::memory_order_release);
+                return;
+            }
 
-            auto actorPtr = actorHandle.get();
+            auto actorPtr = std::as_const(actorHandle).get();
             if (!actorPtr) {
-                FinishOutfitTask(actorHandle);
+                FinishOutfitTask(actorHandle, generation);
+                guard->active.store(false, std::memory_order_release);
                 return;
             }
             auto* actor = actorPtr.get();
 
             if (waitForPostLoadSettle) {
                 if (const auto deferMs = PostLoadSettleDelayMs()) {
-                    DeferOutfitReEquip(actorHandle, attempt, *deferMs, generation, true);
+                    DeferOutfitReEquip(actorHandle, attempt, *deferMs, generation, true, std::move(guard));
                     return;
                 }
+            }
+
+            if (IsUnsafeRestoreMenuOpen()) {
+                DeferOutfitReEquip(
+                    actorHandle, attempt, kSceneRetryDelayMs, generation, waitForPostLoadSettle, std::move(guard));
+                return;
             }
 
             if (!actor->Is3DLoaded()) {
                 if (attempt < kOutfitMaxRetries) {
                     DeferOutfitReEquip(
-                        actorHandle, attempt + 1, kOutfitRetryDelayMs, generation, waitForPostLoadSettle);
+                        actorHandle, attempt + 1, kOutfitRetryDelayMs, generation, waitForPostLoadSettle, std::move(guard));
                 } else {
                     logger::warn("CellHandler: gave up outfit re-equip on {} after {} attempts ({}ms delay)",
                         actor->GetDisplayFullName(), kOutfitMaxRetries, kOutfitRetryDelayMs);
-                    FinishOutfitTask(actorHandle);
+                    FinishOutfitTask(actorHandle, generation);
+                    guard->active.store(false, std::memory_order_release);
                 }
                 return;
             }
 
             if (!actor->IsDead() && !ModOverrides::GetSingleton().Contains(actor->GetFormID()) &&
                 SceneCompat::GetSingleton().ShouldSuppressAutoDress(actor)) {
-                DeferOutfitReEquip(actorHandle, attempt, kSceneRetryDelayMs, generation, waitForPostLoadSettle);
+                DeferOutfitReEquip(
+                    actorHandle, attempt, kSceneRetryDelayMs, generation, waitForPostLoadSettle, std::move(guard));
+                return;
+            }
+
+            auto& outfits = OutfitManager::GetSingleton();
+            if ((outfits.IsCycling() && outfits.GetTarget() == actor) ||
+                WigManager::GetSingleton().IsWigScreen(actor)) {
+                DeferOutfitReEquip(
+                    actorHandle, attempt, kSceneRetryDelayMs, generation, waitForPostLoadSettle, std::move(guard));
                 return;
             }
 
             if (!DoOutfitReEquip(actor, attempt)) {
                 if (attempt < kOutfitMaxRetries) {
                     DeferOutfitReEquip(
-                        actorHandle, attempt + 1, kOutfitRetryDelayMs, generation, waitForPostLoadSettle);
+                        actorHandle, attempt + 1, kOutfitRetryDelayMs, generation, waitForPostLoadSettle, std::move(guard));
                 } else {
                     logger::warn(
                         "CellHandler: OBody never reached a safe state for automatic outfit re-equip on {}",
                         actor->GetDisplayFullName());
-                    FinishOutfitTask(actorHandle);
+                    FinishOutfitTask(actorHandle, generation);
+                    guard->active.store(false, std::memory_order_release);
                 }
                 return;
             }
 
-            FinishOutfitTask(actorHandle);
+            FinishOutfitTask(actorHandle, generation);
+            guard->active.store(false, std::memory_order_release);
         };
 
-        if (delayMs > 0) {
-            Tailor::Delayed::AddTask(std::chrono::milliseconds(delayMs), std::move(schedule));
-            return;
-        }
-
-        SKSE::GetTaskInterface()->AddTask(std::move(schedule));
+        DispatchCellTask(delayMs, std::move(schedule));
     }
 
     // --- Wig Re-Equip ---
 
-    void DeferWigReEquip(
-        RE::ActorHandle actorHandle,
-        int32_t attempt,
-        bool nffDelayed,
-        std::uint64_t generation,
-        int32_t delayMs,
-        bool waitForPostLoadSettle);
-
     void DoWigReEquip(RE::Actor* actor, int32_t attempt)
     {
+        // An NPC in an open editor is redressed by the editor when it closes.
+        if (OutfitManager::GetSingleton().IsCreateSessionActor(actor)) return;
         if (!WigManager::GetSingleton().RestorePendingHeadwear(actor)) return;
         // Tailor never puts a wig on a child.
         if (Tailor::Children::Skip(actor)) return;
@@ -314,23 +400,34 @@ namespace
         bool nffDelayed,
         std::uint64_t generation,
         int32_t delayMs,
-        bool waitForPostLoadSettle)
+        bool waitForPostLoadSettle,
+        std::shared_ptr<PendingHandleGuard> guard)
     {
-        auto schedule = [actorHandle, attempt, nffDelayed, generation, waitForPostLoadSettle]() {
-            if (generation != sOutfitTaskGeneration.load()) return;
+        auto schedule = [actorHandle, attempt, nffDelayed, generation, waitForPostLoadSettle, guard = std::move(guard)]() mutable {
+            if (generation != sOutfitTaskGeneration.load()) {
+                guard->active.store(false, std::memory_order_release);
+                return;
+            }
 
-            auto actorPtr = actorHandle.get();
+            auto actorPtr = std::as_const(actorHandle).get();
             if (!actorPtr) {
-                FinishWigTask(actorHandle);
+                FinishWigTask(actorHandle, generation);
+                guard->active.store(false, std::memory_order_release);
                 return;
             }
             auto* actor = actorPtr.get();
 
             if (waitForPostLoadSettle) {
                 if (const auto deferMs = PostLoadSettleDelayMs(kWigInitialDelayMs)) {
-                    DeferWigReEquip(actorHandle, attempt, nffDelayed, generation, *deferMs, true);
+                    DeferWigReEquip(actorHandle, attempt, nffDelayed, generation, *deferMs, true, std::move(guard));
                     return;
                 }
+            }
+
+            if (IsUnsafeRestoreMenuOpen()) {
+                DeferWigReEquip(
+                    actorHandle, attempt, nffDelayed, generation, kSceneRetryDelayMs, waitForPostLoadSettle, std::move(guard));
+                return;
             }
 
             if (HasPendingOutfitTask(actorHandle)) {
@@ -343,7 +440,8 @@ namespace
                     nffDelayed,
                     generation,
                     inScene ? kSceneRetryDelayMs : kWigInitialDelayMs,
-                    waitForPostLoadSettle);
+                    waitForPostLoadSettle,
+                    std::move(guard));
                 return;
             }
 
@@ -355,18 +453,29 @@ namespace
                         nffDelayed,
                         generation,
                         kWigRetryDelayMs,
-                        waitForPostLoadSettle);
+                        waitForPostLoadSettle,
+                        std::move(guard));
                 } else {
                     logger::warn("CellHandler: gave up wig re-equip on {} after {} retries",
                         actor->GetDisplayFullName(), attempt);
-                    FinishWigTask(actorHandle);
+                    FinishWigTask(actorHandle, generation);
+                    guard->active.store(false, std::memory_order_release);
                 }
                 return;
             }
 
             if (!actor->IsDead() && !ModOverrides::GetSingleton().Contains(actor->GetFormID()) &&
                 SceneCompat::GetSingleton().ShouldSuppressAutoDress(actor)) {
-                DeferWigReEquip(actorHandle, attempt, nffDelayed, generation, kSceneRetryDelayMs, waitForPostLoadSettle);
+                DeferWigReEquip(
+                    actorHandle, attempt, nffDelayed, generation, kSceneRetryDelayMs, waitForPostLoadSettle, std::move(guard));
+                return;
+            }
+
+            auto& outfits = OutfitManager::GetSingleton();
+            if (WigManager::GetSingleton().IsWigScreen(actor) ||
+                (outfits.IsCycling() && outfits.GetTarget() == actor)) {
+                DeferWigReEquip(
+                    actorHandle, attempt, nffDelayed, generation, kSceneRetryDelayMs, waitForPostLoadSettle, std::move(guard));
                 return;
             }
 
@@ -379,31 +488,30 @@ namespace
                     true,
                     generation,
                     kNFFExtraDelayMs,
-                    waitForPostLoadSettle);
+                    waitForPostLoadSettle,
+                    std::move(guard));
                 return;
             }
 
             DoWigReEquip(actor, attempt);
-            FinishWigTask(actorHandle);
+            FinishWigTask(actorHandle, generation);
+            guard->active.store(false, std::memory_order_release);
         };
 
         // AddTask calls made from inside a running task drain in the same frame.
         // Use real time between retries so actor 3D and NFF outfit work can advance.
-        if (delayMs > 0) {
-            Tailor::Delayed::AddTask(std::chrono::milliseconds(delayMs), std::move(schedule));
-            return;
-        }
-
-        SKSE::GetTaskInterface()->AddTask(std::move(schedule));
+        DispatchCellTask(delayMs, std::move(schedule));
     }
 }
 
 void CellHandler::QueueWigReEquip(RE::ActorHandle actorHandle, int32_t delayMs, bool waitForPostLoadSettle)
 {
-    const auto actor = actorHandle.get();
+    const auto actor = std::as_const(actorHandle).get();
     if (!actor || actor->IsPlayerRef()) return;
     const auto handle = actorHandle.native_handle();
     if (handle == 0) return;
+
+    auto guard = std::make_shared<PendingHandleGuard>(actorHandle, true);
     std::uint64_t generation = 0;
     {
         std::lock_guard lock(sPendingOutfitMutex);
@@ -411,8 +519,10 @@ void CellHandler::QueueWigReEquip(RE::ActorHandle actorHandle, int32_t delayMs, 
             return;
         }
         generation = sOutfitTaskGeneration.load();
+        guard->generation = generation;
+        guard->active.store(true, std::memory_order_release);
     }
-    DeferWigReEquip(actorHandle, 0, false, generation, delayMs, waitForPostLoadSettle);
+    DeferWigReEquip(actorHandle, 0, false, generation, delayMs, waitForPostLoadSettle, std::move(guard));
 }
 
 CellHandler* CellHandler::GetSingleton()
@@ -443,6 +553,7 @@ void CellHandler::QueueOutfitReEquip(RE::ActorHandle actorHandle, int32_t delayM
     const auto handle = actorHandle.native_handle();
     if (handle == 0) return;
 
+    auto guard = std::make_shared<PendingHandleGuard>(actorHandle, false);
     std::uint64_t generation = 0;
     {
         std::lock_guard lock(sPendingOutfitMutex);
@@ -450,6 +561,8 @@ void CellHandler::QueueOutfitReEquip(RE::ActorHandle actorHandle, int32_t delayM
             return;
         }
         generation = sOutfitTaskGeneration.load();
+        guard->generation = generation;
+        guard->active.store(true, std::memory_order_release);
     }
 
     DeferOutfitReEquip(
@@ -457,7 +570,8 @@ void CellHandler::QueueOutfitReEquip(RE::ActorHandle actorHandle, int32_t delayM
         0,
         delayMs,
         generation,
-        waitForPostLoadSettle);
+        waitForPostLoadSettle,
+        std::move(guard));
 }
 
 void CellHandler::InvalidatePendingOutfitTasks()
@@ -478,53 +592,59 @@ RE::BSEventNotifyControl CellHandler::ProcessEvent(
     const RE::TESCellAttachDetachEvent*                event,
     RE::BSTEventSource<RE::TESCellAttachDetachEvent>*)
 {
-    if (!event) {
-        return RE::BSEventNotifyControl::kContinue;
-    }
-
-    auto ref = event->reference.get();
-    if (!ref) return RE::BSEventNotifyControl::kContinue;
-
-    auto* actor = ref->As<RE::Actor>();
-    if (!actor || actor->IsPlayerRef()) {
-        return RE::BSEventNotifyControl::kContinue;
-    }
-
-    if (!event->attached) {
-        // Cell detach — process any deferred wig inventory removals.
-        WigManager::GetSingleton().ProcessDeferredRemoval(actor);
-        return RE::BSEventNotifyControl::kContinue;
-    }
-
-    // Cell attach — re-equip outfit if assigned (staggered to avoid SKEE morph memory burst)
-    auto& outfitAssignments = OutfitAssignments::GetSingleton();
-    auto actorId = actor->GetFormID();
-    const auto settleMs = static_cast<int32_t>(Tailor::Situations::kArrivalSettle.count());
-    bool outfitQueued = false;
-    int32_t outfitDelayMs = 0;
-    if (outfitAssignments.HasAssignment(actorId) || outfitAssignments.HasAnySituation(actorId) ||
-        outfitAssignments.IsRestoreDefaultPending(actorId) || ModOverrides::GetSingleton().Contains(actorId) ||
-        SituationRules::GetSingleton().HasActorRules(actorId) || SituationRules::GetSingleton().IsDressed(actorId) ||
-        OutfitManager::GetSingleton().IsReturningToOwnOutfit(actorId)) {
-        // Auto-reset stagger counter after a gap (new cell transition burst)
-        auto nowMs = NowSteadyMs();
-        if (nowMs - sLastStaggerTimeMs.load() > kStaggerResetMs) {
-            sStaggerIndex.store(0);
+    try {
+        if (!event) {
+            return RE::BSEventNotifyControl::kContinue;
         }
-        sLastStaggerTimeMs.store(nowMs);
 
-        // Let the engine's initial equip pass settle before dressing newly attached NPCs.
-        outfitDelayMs = settleMs + sStaggerIndex.fetch_add(1) * kStaggerMs;
-        QueueOutfitReEquip(actor->GetHandle(), outfitDelayMs, true);
-        outfitQueued = true;
-    }
+        auto ref = event->reference.get();
+        if (!ref) return RE::BSEventNotifyControl::kContinue;
 
-    // Cell attach — re-equip wig after post-load settle and any pending outfit task.
-    if (WigManager::GetSingleton().HasPendingHeadwear(actor) ||
-        WigAssignments::GetSingleton().HasAssignment(actorId) ||
-        WigAssignments::GetSingleton().HasAnySituation(actorId)) {
-        const int32_t wigDelayMs = outfitQueued ? (outfitDelayMs + kWigInitialDelayMs) : (settleMs + kWigInitialDelayMs);
-        QueueWigReEquip(actor->GetHandle(), wigDelayMs, true);
+        auto* actor = ref->As<RE::Actor>();
+        if (!actor || actor->IsPlayerRef()) {
+            return RE::BSEventNotifyControl::kContinue;
+        }
+
+        if (!event->attached) {
+            // Cell detach - process any deferred wig inventory removals.
+            WigManager::GetSingleton().ProcessDeferredRemoval(actor);
+            return RE::BSEventNotifyControl::kContinue;
+        }
+
+        // Cell attach - re-equip outfit if assigned (staggered to avoid SKEE morph memory burst)
+        auto& outfitAssignments = OutfitAssignments::GetSingleton();
+        auto actorId = actor->GetFormID();
+        const auto settleMs = static_cast<int32_t>(Tailor::Situations::kArrivalSettle.count());
+        bool outfitQueued = false;
+        int32_t outfitDelayMs = 0;
+        if (outfitAssignments.HasAssignment(actorId) || outfitAssignments.HasAnySituation(actorId) ||
+            outfitAssignments.IsRestoreDefaultPending(actorId) || ModOverrides::GetSingleton().Contains(actorId) ||
+            SituationRules::GetSingleton().HasActorRules(actorId) || SituationRules::GetSingleton().IsDressed(actorId) ||
+            OutfitManager::GetSingleton().IsReturningToOwnOutfit(actorId)) {
+            // Auto-reset stagger counter after a gap (new cell transition burst)
+            auto nowMs = NowSteadyMs();
+            if (nowMs - sLastStaggerTimeMs.load() > kStaggerResetMs) {
+                sStaggerIndex.store(0);
+            }
+            sLastStaggerTimeMs.store(nowMs);
+
+            // Let the engine's initial equip pass settle before dressing newly attached NPCs.
+            outfitDelayMs = settleMs + sStaggerIndex.fetch_add(1) * kStaggerMs;
+            QueueOutfitReEquip(actor->GetHandle(), outfitDelayMs, true);
+            outfitQueued = true;
+        }
+
+        // Cell attach - re-equip wig after post-load settle and any pending outfit task.
+        if (WigManager::GetSingleton().HasPendingHeadwear(actor) ||
+            WigAssignments::GetSingleton().HasAssignment(actorId) ||
+            WigAssignments::GetSingleton().HasAnySituation(actorId)) {
+            const int32_t wigDelayMs = outfitQueued ? (outfitDelayMs + kWigInitialDelayMs) : (settleMs + kWigInitialDelayMs);
+            QueueWigReEquip(actor->GetHandle(), wigDelayMs, true);
+        }
+    } catch (const std::exception& e) {
+        logger::error("CellHandler: uncaught exception in TESCellAttachDetachEvent: {}", e.what());
+    } catch (...) {
+        logger::error("CellHandler: unknown exception in TESCellAttachDetachEvent");
     }
 
     return RE::BSEventNotifyControl::kContinue;
@@ -534,14 +654,20 @@ RE::BSEventNotifyControl CellHandler::ProcessEvent(
     const RE::TESCellFullyLoadedEvent*                 event,
     RE::BSTEventSource<RE::TESCellFullyLoadedEvent>*)
 {
-    if (!event) {
-        return RE::BSEventNotifyControl::kContinue;
-    }
+    try {
+        if (!event) {
+            return RE::BSEventNotifyControl::kContinue;
+        }
 
-    // Cell finished loading — re-apply hair colors for nearby NPCs.
-    // Catches followers who travel with the player (persistent refs).
-    WigManager::GetSingleton().ReApplyAllHairColors();
-    WigManager::GetSingleton().SchedulePlayerHairRetint();
+        // Cell finished loading - re-apply hair colors for nearby NPCs.
+        // Catches followers who travel with the player (persistent refs).
+        WigManager::GetSingleton().ReApplyAllHairColors();
+        WigManager::GetSingleton().SchedulePlayerHairRetint();
+    } catch (const std::exception& e) {
+        logger::error("CellHandler: uncaught exception in TESCellFullyLoadedEvent: {}", e.what());
+    } catch (...) {
+        logger::error("CellHandler: unknown exception in TESCellFullyLoadedEvent");
+    }
 
     return RE::BSEventNotifyControl::kContinue;
 }
@@ -550,16 +676,22 @@ RE::BSEventNotifyControl CellHandler::ProcessEvent(
     const RE::MenuOpenCloseEvent*                 event,
     RE::BSTEventSource<RE::MenuOpenCloseEvent>*)
 {
-    if (!event || event->menuName != RE::LoadingMenu::MENU_NAME) {
-        return RE::BSEventNotifyControl::kContinue;
-    }
+    try {
+        if (!event || event->menuName != RE::LoadingMenu::MENU_NAME) {
+            return RE::BSEventNotifyControl::kContinue;
+        }
 
-    if (event->opening) {
-        sLoadingMenuOpen.store(true);
-    } else {
-        sPostLoadStaggerIndex.store(0);
-        sLastLoadingCloseMs.store(NowSteadyMs());
-        sLoadingMenuOpen.store(false);
+        if (event->opening) {
+            sLoadingMenuOpen.store(true);
+        } else {
+            sPostLoadStaggerIndex.store(0);
+            sLastLoadingCloseMs.store(NowSteadyMs());
+            sLoadingMenuOpen.store(false);
+        }
+    } catch (const std::exception& e) {
+        logger::error("CellHandler: uncaught exception in MenuOpenCloseEvent: {}", e.what());
+    } catch (...) {
+        logger::error("CellHandler: unknown exception in MenuOpenCloseEvent");
     }
 
     return RE::BSEventNotifyControl::kContinue;

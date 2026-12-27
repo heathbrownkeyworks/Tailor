@@ -12,9 +12,11 @@
 #include "player/PlayerModel.h"
 #include "preview/TailorPreviewSession.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstring>
-#include <thread>
+#include <exception>
+#include <memory>
 
 namespace
 {
@@ -108,29 +110,42 @@ void WigManager::SetRecoveryEnabled(bool enabled)
 {
     std::lock_guard lock(_mutex);
     _wigRecovery.SetEnabled(enabled);
+    if (!enabled) _playerWigTakenOffInMenuPending = false;
 }
 
 RE::BSEventNotifyControl WigManager::ProcessEvent(const RE::TESEquipEvent* event,
     RE::BSTEventSource<RE::TESEquipEvent>*)
 {
-    if (event && event->actor && event->actor->IsPlayerRef()) {
-        // Armor changes rebuild the player's hair model; Tailor's tint goes back on after.
-        if (RE::TESForm::LookupByID<RE::TESObjectARMO>(event->baseObject)) SchedulePlayerHairRetint();
-        // Headgear the player puts on takes their wig off, as an outfit's does.
-        if (event->equipped) QueuePlayerWigRecovery(event->actor->As<RE::Actor>(), event->baseObject, true, "equip");
+    try {
+        if (event && event->actor && event->actor->IsPlayerRef()) {
+            // Armor changes rebuild the player's hair model; Tailor's tint goes back on after.
+            if (RE::TESForm::LookupByID<RE::TESObjectARMO>(event->baseObject)) SchedulePlayerHairRetint();
+            // Headgear the player puts on takes their wig off, as an outfit's does.
+            if (event->equipped) QueuePlayerWigRecovery(event->actor->As<RE::Actor>(), event->baseObject, true, "equip");
+        }
+        if (!event || event->equipped || !event->actor) return RE::BSEventNotifyControl::kContinue;
+        QueueWigRecovery(event->actor->As<RE::Actor>(), event->baseObject, "unequip");
+    } catch (const std::exception& e) {
+        logger::error("WigManager: uncaught exception in TESEquipEvent: {}", e.what());
+    } catch (...) {
+        logger::error("WigManager: unknown exception in TESEquipEvent");
     }
-    if (!event || event->equipped || !event->actor) return RE::BSEventNotifyControl::kContinue;
-    QueueWigRecovery(event->actor->As<RE::Actor>(), event->baseObject, "unequip");
     return RE::BSEventNotifyControl::kContinue;
 }
 
 RE::BSEventNotifyControl WigManager::ProcessEvent(const RE::TESContainerChangedEvent* event,
     RE::BSTEventSource<RE::TESContainerChangedEvent>*)
 {
-    if (!event || !event->oldContainer || event->oldContainer == event->newContainer) {
-        return RE::BSEventNotifyControl::kContinue;
+    try {
+        if (!event || !event->oldContainer || event->oldContainer == event->newContainer) {
+            return RE::BSEventNotifyControl::kContinue;
+        }
+        QueueWigRecovery(RE::TESForm::LookupByID<RE::Actor>(event->oldContainer), event->baseObj, "container removal");
+    } catch (const std::exception& e) {
+        logger::error("WigManager: uncaught exception in TESContainerChangedEvent: {}", e.what());
+    } catch (...) {
+        logger::error("WigManager: unknown exception in TESContainerChangedEvent");
     }
-    QueueWigRecovery(RE::TESForm::LookupByID<RE::Actor>(event->oldContainer), event->baseObj, "container removal");
     return RE::BSEventNotifyControl::kContinue;
 }
 
@@ -152,104 +167,148 @@ void WigManager::QueueWigRecovery(RE::Actor* actor, RE::FormID changedArmorId, c
         return;
     }
 
-    std::lock_guard lock(_mutex);
+    std::unique_lock lock(_mutex);
     const auto state = WigAssignments::GetSingleton().GetState(actor->GetFormID());
     auto* armor = state ? state->currentWig.Resolve() : nullptr;
     if (!armor) return;
 
     const auto request = _wigRecovery.Queue(actor->GetFormID(), armor->GetFormID());
-    if (request) {
-        logger::info("Wig recovery: queued {:08X} on {:08X} from {} of armor {:08X} (token {})",
-            armor->GetFormID(), actor->GetFormID(), eventName, changedArmorId, request->token);
-        // Leave the equipment event stack before repairing. AddTask may run in
-        // this frame; there is deliberately no multi-second initial delay.
-        SKSE::GetTaskInterface()->AddTask([this, handle = actor->GetHandle(), request = *request]() {
-            RecoverWig(handle, request);
-        });
-    } else {
+    if (!request) {
         logger::debug("Wig recovery: suppressed {:08X} on {:08X}: {}",
             armor->GetFormID(), actor->GetFormID(), _wigRecovery.QueueBlockReason(actor->GetFormID(), armor->GetFormID()));
+        return;
+    }
+
+    const auto queuedRequest = *request;
+    const auto handle = actor->GetHandle();
+    logger::info("Wig recovery: queued {:08X} on {:08X} from {} of armor {:08X} (token {})",
+        armor->GetFormID(), actor->GetFormID(), eventName, changedArmorId, queuedRequest.token);
+    lock.unlock();
+
+    // Leave the equipment event stack before repairing. AddTask may run in
+    // this frame; there is deliberately no multi-second initial delay.
+    auto* tasks = SKSE::GetTaskInterface();
+    if (!tasks) {
+        std::lock_guard finishLock(_mutex);
+        _wigRecovery.Finish(queuedRequest);
+        return;
+    }
+    try {
+        tasks->AddTask([this, handle, queuedRequest]() {
+            try {
+                RecoverWig(handle, queuedRequest);
+            } catch (const std::exception& e) {
+                logger::error("Wig recovery: uncaught exception in RecoverWig: {}", e.what());
+                std::lock_guard finishLock(_mutex);
+                _wigRecovery.Finish(queuedRequest);
+            } catch (...) {
+                logger::error("Wig recovery: unknown exception in RecoverWig");
+                std::lock_guard finishLock(_mutex);
+                _wigRecovery.Finish(queuedRequest);
+            }
+        });
+    } catch (const std::exception& e) {
+        logger::error("Wig recovery: failed to queue NPC wig recovery: {}", e.what());
+        std::lock_guard finishLock(_mutex);
+        _wigRecovery.Finish(queuedRequest);
+    } catch (...) {
+        logger::error("Wig recovery: unknown error queueing NPC wig recovery");
+        std::lock_guard finishLock(_mutex);
+        _wigRecovery.Finish(queuedRequest);
     }
 }
 
 void WigManager::RecoverWig(RE::ActorHandle handle, Tailor::Wigs::WigRecoveryPolicy::Request request)
 {
-    const auto ref = handle.get();
+    const auto ref = std::as_const(handle).get();
     auto* actor = ref.get();
     const bool inScene = actor &&
         !ModOverrides::GetSingleton().Contains(request.actorId) &&
         SceneCompat::GetSingleton().ShouldSuppressAutoDress(actor);
 
-    std::lock_guard lock(_mutex);
-    if (!_wigRecovery.IsCurrent(request)) {
-        logger::info("Wig recovery: skipped stale token {} on {:08X}", request.token, request.actorId);
-        return;
-    }
-    if (inScene) {
-        _wigRecovery.Finish(request);
-        return;
-    }
-
-    auto& assignments = WigAssignments::GetSingleton();
-    const auto state = assignments.GetState(request.actorId);
-    auto* armor = state ? state->currentWig.Resolve() : nullptr;
-    const bool sameAssignment = armor && armor->GetFormID() == request.wigFormId;
-    const bool ready = actor && actor->GetFormID() == request.actorId &&
-        !actor->IsPlayerRef() && !actor->IsDead() && actor->Is3DLoaded();
-    const bool previewing = actor && actor == GetTarget() &&
-        (_cycleState || _previewState || Tailor::Preview::TailorPreviewSession::GetSingleton().IsActive());
-    const auto count = ready && armor ? GetActorItemCount(actor, armor) : 0;
-    const bool equipped = ready && armor && actor->GetWornArmor(armor->GetFormID());
-    const bool headwear = ready && armor && Tailor::Wigs::OutfitHidesWig(actor, armor, nullptr,
-        SituationHelmets::GetSingleton().TakenPieces(actor));
-    const auto action = Tailor::Wigs::WigRecoveryPolicy::Decide(sameAssignment, ready, previewing || headwear, equipped, count);
-    auto* equipManager = RE::ActorEquipManager::GetSingleton();
-    if (action == Tailor::Wigs::RecoveryAction::Skip || !equipManager) {
-        // A fast armor-change check can precede the gear refresh. Protect the
-        // still-worn instance now, without causing an equip/unequip cycle.
-        if (sameAssignment && ready && !previewing && !headwear && equipped) {
-            Tailor::Wigs::EquipProtectedWig(actor, armor);
+    {
+        std::lock_guard lock(_mutex);
+        if (!_wigRecovery.IsCurrent(request)) {
+            logger::info("Wig recovery: skipped stale token {} on {:08X}", request.token, request.actorId);
+            return;
         }
-        logger::info("Wig recovery: skipped {:08X} on {:08X} (sameAssignment={}, ready={}, preview={}, headwear={}, worn={}, inventory={}, equipManager={})",
-            request.wigFormId, request.actorId, sameAssignment, ready, previewing, headwear, equipped, count, equipManager != nullptr);
-        _wigRecovery.Finish(request);
-        return;
+        if (inScene) {
+            _wigRecovery.Finish(request);
+            return;
+        }
+
+        auto& assignments = WigAssignments::GetSingleton();
+        const auto state = assignments.GetState(request.actorId);
+        auto* armor = state ? state->currentWig.Resolve() : nullptr;
+        const bool sameAssignment = armor && armor->GetFormID() == request.wigFormId;
+        const bool ready = actor && actor->GetFormID() == request.actorId &&
+            !actor->IsPlayerRef() && !actor->IsDead() && actor->Is3DLoaded();
+        const bool previewing = actor && actor == GetTarget() &&
+            (_cycleState || _previewState || Tailor::Preview::TailorPreviewSession::GetSingleton().IsActive());
+        const auto count = ready && armor ? GetActorItemCount(actor, armor) : 0;
+        const bool equipped = ready && armor && actor->GetWornArmor(armor->GetFormID());
+        const bool headwear = ready && armor && Tailor::Wigs::OutfitHidesWig(actor, armor, nullptr,
+            SituationHelmets::GetSingleton().TakenPieces(actor));
+        const auto action = Tailor::Wigs::WigRecoveryPolicy::Decide(sameAssignment, ready, previewing || headwear, equipped, count);
+        auto* equipManager = RE::ActorEquipManager::GetSingleton();
+        if (action == Tailor::Wigs::RecoveryAction::Skip || !equipManager) {
+            // A fast armor-change check can precede the gear refresh. Protect the
+            // still-worn instance now, without causing an equip/unequip cycle.
+            if (sameAssignment && ready && !previewing && !headwear && equipped) {
+                Tailor::Wigs::EquipProtectedWig(actor, armor);
+            }
+            logger::info("Wig recovery: skipped {:08X} on {:08X} (sameAssignment={}, ready={}, preview={}, headwear={}, worn={}, inventory={}, equipManager={})",
+                request.wigFormId, request.actorId, sameAssignment, ready, previewing, headwear, equipped, count, equipManager != nullptr);
+            _wigRecovery.Finish(request);
+            return;
+        }
+
+        const bool added = action == Tailor::Wigs::RecoveryAction::AddAndEquip;
+        if (added) {
+            actor->AddObjectToContainer(armor, nullptr, 1, nullptr);
+            assignments.MarkItemAdded(request.actorId);
+            assignments.Save();
+        }
+        if (auto* npc = actor->GetActorBase()) {
+            EnsureArmorAddonRace(armor, npc->GetRace(), npc->GetSex());
+        }
+        Tailor::Wigs::EquipProtectedWig(actor, armor);
+        ReApplyHairColor(actor);
+        logger::info("Wig recovery: requested '{}' on {:08X} after external armor change (inventory {}, added {})",
+            state->currentWig.name, request.actorId, count, added);
     }
 
-    const bool added = action == Tailor::Wigs::RecoveryAction::AddAndEquip;
-    if (added) {
-        actor->AddObjectToContainer(armor, nullptr, 1, nullptr);
-        assignments.MarkItemAdded(request.actorId);
-        assignments.Save();
-    }
-    if (auto* npc = actor->GetActorBase()) {
-        EnsureArmorAddonRace(armor, npc->GetRace(), npc->GetSex());
-    }
-    Tailor::Wigs::EquipProtectedWig(actor, armor);
-    ReApplyHairColor(actor);
     ScheduleActorHairRetint(handle, {1, 5, 12});
-    logger::info("Wig recovery: requested '{}' on {:08X} after external armor change (inventory {}, added {})",
-        state->currentWig.name, request.actorId, count, added);
 
     // Keep the request pending while the queued equip settles. Any immediate
     // unequip caused by this repair is absorbed; do not fight an equipment loop.
-    std::thread([this, handle, request]() {
-        std::this_thread::sleep_for(std::chrono::seconds(1));
-        SKSE::GetTaskInterface()->AddTask([this, handle, request]() {
+    auto armed = std::make_shared<std::atomic_bool>(true);
+    std::shared_ptr<void> finishGuard(nullptr, [this, request, armed](void*) {
+        if (!armed->load(std::memory_order_acquire)) return;
+        try {
             std::lock_guard finishLock(_mutex);
-            if (!_wigRecovery.IsCurrent(request)) return;
-            const auto actorRef = handle.get();
-            if (actorRef && actorRef->Is3DLoaded() && !actorRef->IsDead()) {
-                if (actorRef->GetWornArmor(request.wigFormId)) {
-                    logger::info("Wig recovery: restored {:08X} on {:08X}", request.wigFormId, request.actorId);
-                } else {
-                    logger::warn("Wig recovery: {:08X} still unequipped on {:08X}; no repeated repair",
-                        request.wigFormId, request.actorId);
-                }
-            }
             _wigRecovery.Finish(request);
-        });
-    }).detach();
+        } catch (...) {
+        }
+    });
+    Tailor::Delayed::AddTask(std::chrono::seconds(1), [this, handle, request, armed, finishGuard]() {
+        std::lock_guard finishLock(_mutex);
+        if (!_wigRecovery.IsCurrent(request)) {
+            armed->store(false, std::memory_order_release);
+            return;
+        }
+        const auto actorRef = handle.get();
+        if (actorRef && actorRef->Is3DLoaded() && !actorRef->IsDead()) {
+            if (actorRef->GetWornArmor(request.wigFormId)) {
+                logger::info("Wig recovery: restored {:08X} on {:08X}", request.wigFormId, request.actorId);
+            } else {
+                logger::warn("Wig recovery: {:08X} still unequipped on {:08X}; no repeated repair",
+                    request.wigFormId, request.actorId);
+            }
+        }
+        _wigRecovery.Finish(request);
+        armed->store(false, std::memory_order_release);
+    });
 }
 
 bool WigManager::IsNFFManaged(RE::Actor* actor) const
@@ -284,50 +343,78 @@ bool WigManager::IsWigScreen(RE::Actor* actor) const
 
 bool WigManager::SetWigScreen(bool enabled)
 {
-    std::lock_guard lock(_mutex);
-    auto ref = _headwearActor.get();
-    auto* actor = ref.get();
+    RE::Actor* actor = nullptr;
     if (enabled) {
-        if (_wigScreen && actor == GetTarget()) return true;
-        if (actor && !SetWigScreen(false)) return false;
-        actor = GetTarget();
-        if (!actor || !actor->Is3DLoaded()) {
-            logger::warn("Headwear: wig screen needs a loaded target");
-            return false;
+        bool needCloseOld = false;
+        {
+            std::lock_guard lock(_mutex);
+            auto ref = std::as_const(_headwearActor).get();
+            actor = ref.get();
+            if (_wigScreen && actor == GetTarget()) return true;
+            needCloseOld = actor != nullptr;
         }
-        _headwearActor = actor->GetHandle();
-        const auto change = _wigRecovery.BeginChange(actor->GetFormID());
-        const auto state = WigAssignments::GetSingleton().GetState(actor->GetFormID());
-        auto* wig = state ? state->currentWig.Resolve() : nullptr;
-        if (!_headwearPreview.Hide(actor, wig)) {
-            if (_headwearPreview.Restore(actor)) _headwearActor = {};
-            logger::warn("Headwear: wig preview blocked by protected equipment on {:08X}", actor->GetFormID());
-            return false;
+        if (needCloseOld && !SetWigScreen(false)) return false;
+        {
+            std::lock_guard lock(_mutex);
+            actor = GetTarget();
+            if (!actor || !actor->Is3DLoaded()) {
+                logger::warn("Headwear: wig screen needs a loaded target");
+                return false;
+            }
+            _headwearActor = actor->GetHandle();
+            const auto change = _wigRecovery.BeginChange(actor->GetFormID());
+            if (actor->IsPlayerRef()) _playerWigTakenOffInMenuPending = false;
+            const auto state = WigAssignments::GetSingleton().GetState(actor->GetFormID());
+            auto* wig = state ? state->currentWig.Resolve() : nullptr;
+            if (!_headwearPreview.Hide(actor, wig)) {
+                if (_headwearPreview.Restore(actor)) _headwearActor = {};
+                logger::warn("Headwear: wig preview blocked by protected equipment on {:08X}", actor->GetFormID());
+                return false;
+            }
+            _wigScreen = true;
         }
-        _wigScreen = true;
         ReEquipWigAfterOutfitChange(actor);
     } else {
-        if (!actor) {
-            ClearActiveHeadwear();
-            return true;
+        bool hasPreview = false;
+        bool hasCycle = false;
+        {
+            std::lock_guard lock(_mutex);
+            auto ref = std::as_const(_headwearActor).get();
+            actor = ref.get();
+            if (!actor) {
+                ClearActiveHeadwear();
+                return true;
+            }
+            hasPreview = _previewState.has_value();
+            hasCycle = _cycleState.has_value();
         }
-        const auto change = _wigRecovery.BeginChange(actor->GetFormID());
         // These restore the prior wig assignment while headgear is still held.
-        if (_previewState) EndPreview();
-        if (_cycleState) CancelCycle();
-        if (_previewState || _cycleState) {
-            logger::warn("Headwear: a wig preview or cycle on {:08X} would not end", actor->GetFormID());
-            return false;
+        if (hasPreview) EndPreview();
+        if (hasCycle) CancelCycle();
+        {
+            std::lock_guard lock(_mutex);
+            auto ref = std::as_const(_headwearActor).get();
+            actor = ref.get();
+            if (!actor) {
+                ClearActiveHeadwear();
+                return true;
+            }
+            const auto change = _wigRecovery.BeginChange(actor->GetFormID());
+            if (actor->IsPlayerRef()) _playerWigTakenOffInMenuPending = false;
+            if (_previewState || _cycleState) {
+                logger::warn("Headwear: a wig preview or cycle on {:08X} would not end", actor->GetFormID());
+                return false;
+            }
+            const auto state = WigAssignments::GetSingleton().GetState(actor->GetFormID());
+            auto* wig = state ? state->currentWig.Resolve() : nullptr;
+            if (!_headwearPreview.Empty() && !Tailor::Wigs::SuspendWig(actor, wig)) return false;
+            _wigScreen = false;
+            if (!_headwearPreview.Restore(actor)) {
+                logger::warn("Headwear: exact outfit restoration still pending on {:08X}", actor->GetFormID());
+                return false;
+            }
+            _headwearActor = {};
         }
-        const auto state = WigAssignments::GetSingleton().GetState(actor->GetFormID());
-        auto* wig = state ? state->currentWig.Resolve() : nullptr;
-        if (!_headwearPreview.Empty() && !Tailor::Wigs::SuspendWig(actor, wig)) return false;
-        _wigScreen = false;
-        if (!_headwearPreview.Restore(actor)) {
-            logger::warn("Headwear: exact outfit restoration still pending on {:08X}", actor->GetFormID());
-            return false;
-        }
-        _headwearActor = {};
         ReEquipWigAfterOutfitChange(actor);
     }
     // The game does not rebuild the player's model while Tailor is open.
@@ -338,16 +425,22 @@ bool WigManager::SetWigScreen(bool enabled)
 
 bool WigManager::PrepareForOutfitChange(RE::Actor* actor, const std::vector<RE::TESForm*>& items)
 {
-    std::lock_guard lock(_mutex);
     // Only headwear moves here, so the player's outfits take the same path.
     if (!actor) return false;
     if (!RestorePendingHeadwear(actor)) return false;
-    if (actor->GetHandle() == _headwearActor &&
-        (_wigScreen || !_headwearPreview.Empty()) && !SetWigScreen(false)) return false;
+    bool needCloseScreen = false;
+    {
+        std::lock_guard lock(_mutex);
+        needCloseScreen = actor->GetHandle() == _headwearActor &&
+            (_wigScreen || !_headwearPreview.Empty());
+    }
+    if (needCloseScreen && !SetWigScreen(false)) return false;
+    std::lock_guard lock(_mutex);
     const auto state = WigAssignments::GetSingleton().GetState(actor->GetFormID());
     auto* wig = state ? state->currentWig.Resolve() : nullptr;
     if (!wig) return true;
     const auto change = _wigRecovery.BeginChange(actor->GetFormID());
+    if (actor->IsPlayerRef()) _playerWigTakenOffInMenuPending = false;
     for (auto* item : items) {
         if (item && Tailor::Wigs::HeadwearConflicts(actor, wig, item->As<RE::TESObjectARMO>()))
             return Tailor::Wigs::SuspendWig(actor, wig);
@@ -361,6 +454,7 @@ void WigManager::ClearHeadwearForGameLoad()
     ClearActiveHeadwear();
     _pendingHeadwear.clear();
     _playerWigLeftOff = false;  // a load puts the player's wig back
+    _playerWigTakenOffInMenuPending = false;
 }
 
 void WigManager::ClearActiveHeadwear()
@@ -374,7 +468,7 @@ void WigManager::ClearActiveHeadwear()
 
 void WigManager::DeferHeadwearRestore()
 {
-    auto ref = _headwearActor.get();
+    auto ref = std::as_const(_headwearActor).get();
     if (auto* actor = ref.get()) {
         PendingHeadwear pending;
         pending.headwear = std::move(_headwearPreview);
@@ -394,22 +488,25 @@ bool WigManager::HasPendingHeadwear(RE::Actor* actor) const
 
 bool WigManager::RestorePendingHeadwear(RE::Actor* actor)
 {
-    std::lock_guard lock(_mutex);
-    auto it = _pendingHeadwear.find(actor->GetFormID());
-    if (it == _pendingHeadwear.end()) return true;
-    if (!actor->Is3DLoaded()) return false;
-    const auto change = _wigRecovery.BeginChange(actor->GetFormID());
-    auto& pending = it->second;
-    if (pending.original) {
-        const auto& original = *pending.original;
-        if (!((original.hadOriginal && original.originalWig.Resolve()) ? EquipWig(actor, original.originalWig) : ResetWig(actor))) return false;
-        pending.original.reset();
+    {
+        std::lock_guard lock(_mutex);
+        auto it = _pendingHeadwear.find(actor->GetFormID());
+        if (it == _pendingHeadwear.end()) return true;
+        if (!actor->Is3DLoaded()) return false;
+        const auto change = _wigRecovery.BeginChange(actor->GetFormID());
+        if (actor->IsPlayerRef()) _playerWigTakenOffInMenuPending = false;
+        auto& pending = it->second;
+        if (pending.original) {
+            const auto& original = *pending.original;
+            if (!((original.hadOriginal && original.originalWig.Resolve()) ? EquipWig(actor, original.originalWig) : ResetWig(actor))) return false;
+            pending.original.reset();
+        }
+        const auto state = WigAssignments::GetSingleton().GetState(actor->GetFormID());
+        auto* wig = state ? state->currentWig.Resolve() : nullptr;
+        if (!pending.headwear.Empty() && !Tailor::Wigs::SuspendWig(actor, wig)) return false;
+        if (!pending.headwear.Restore(actor)) return false;
+        _pendingHeadwear.erase(it);
     }
-    const auto state = WigAssignments::GetSingleton().GetState(actor->GetFormID());
-    auto* wig = state ? state->currentWig.Resolve() : nullptr;
-    if (!pending.headwear.Empty() && !Tailor::Wigs::SuspendWig(actor, wig)) return false;
-    if (!pending.headwear.Restore(actor)) return false;
-    _pendingHeadwear.erase(it);
     ReEquipWigAfterOutfitChange(actor);
     logger::info("Headwear: completed deferred restoration for {:08X}", actor->GetFormID());
     return true;
@@ -617,54 +714,58 @@ bool WigManager::ResetToDefaultHair(RE::Actor* actor)
     if (actor && actor->IsPlayerRef()) return ResetPlayerToDefaultHair(actor);
     if (!actor || actor->IsPlayerRef() || !actor->Is3DLoaded()) return false;
 
-    std::lock_guard lock(_mutex);
     const auto actorId = actor->GetFormID();
-    const auto wigChange = _wigRecovery.BeginChange(actorId);
-    auto& assignments = WigAssignments::GetSingleton();
-    std::unordered_set<std::uint32_t> wigForms;
-    const auto remember = [&](const WigEntry& entry) {
-        if (auto* armor = entry.Resolve()) wigForms.insert(armor->GetFormID());
-    };
+    RE::ActorHandle handle;
+    {
+        std::lock_guard lock(_mutex);
+        const auto wigChange = _wigRecovery.BeginChange(actorId);
+        auto& assignments = WigAssignments::GetSingleton();
+        std::unordered_set<std::uint32_t> wigForms;
+        const auto remember = [&](const WigEntry& entry) {
+            if (auto* armor = entry.Resolve()) wigForms.insert(armor->GetFormID());
+        };
 
-    // Use the existing Add Wigs detection, independent of library membership
-    // and browser blacklist, so deleted/unregistered wigs are still removed.
-    for (const auto& mod : ScanAllModWigs()) {
-        for (const auto& wig : mod.wigs) remember({wig.formId, wig.plugin, wig.name});
-    }
-    // Explicitly registered wigs may use nonstandard slots or have changed
-    // records since registration. Preserve their identity for this cleanup.
-    for (std::size_t i = 0; i < kCategoryCount; ++i) {
-        for (const auto& wig : WigLibrary::GetSingleton().GetCategory(static_cast<WigCategory>(i))) remember(wig);
-    }
-    if (const auto state = assignments.GetState(actorId)) remember(state->currentWig);
-    for (const auto situation : {OutfitSituation::Adventuring, OutfitSituation::Town,
-            OutfitSituation::Home, OutfitSituation::Sleep}) {
-        remember(assignments.GetSituationWig(actorId, situation));
-    }
-    if (actor == GetTarget()) {
-        if (_cycleState) {
-            remember(_cycleState->originalWig);
-            for (const auto& wig : _cycleState->wigs) remember(wig);
+        // Use the existing Add Wigs detection, independent of library membership
+        // and browser blacklist, so deleted/unregistered wigs are still removed.
+        for (const auto& mod : ScanAllModWigs()) {
+            for (const auto& wig : mod.wigs) remember({wig.formId, wig.plugin, wig.name});
         }
-        if (_previewState) remember(_previewState->originalWig);
-    }
+        // Explicitly registered wigs may use nonstandard slots or have changed
+        // records since registration. Preserve their identity for this cleanup.
+        for (std::size_t i = 0; i < kCategoryCount; ++i) {
+            for (const auto& wig : WigLibrary::GetSingleton().GetCategory(static_cast<WigCategory>(i))) remember(wig);
+        }
+        if (const auto state = assignments.GetState(actorId)) remember(state->currentWig);
+        for (const auto situation : {OutfitSituation::Adventuring, OutfitSituation::Town,
+                OutfitSituation::Home, OutfitSituation::Sleep}) {
+            remember(assignments.GetSituationWig(actorId, situation));
+        }
+        if (actor == GetTarget()) {
+            if (_cycleState) {
+                remember(_cycleState->originalWig);
+                for (const auto& wig : _cycleState->wigs) remember(wig);
+            }
+            if (_previewState) remember(_previewState->originalWig);
+        }
 
-    if (!Tailor::Wigs::RemoveInventoryWigs(actor, wigForms)) {
-        logger::warn("Default Hair: could not remove all wigs from {:08X}", actorId);
-        return false;
+        if (!Tailor::Wigs::RemoveInventoryWigs(actor, wigForms)) {
+            logger::warn("Default Hair: could not remove all wigs from {:08X}", actorId);
+            return false;
+        }
+        // Do not cancel/restore a preview: Default Hair replaces its original too.
+        if (actor == GetTarget()) {
+            _cycleState.reset();
+            _previewState.reset();
+        }
+        assignments.ClearAssignment(actorId);
+        assignments.SetAssignedWig(actorId, {});
+        assignments.ClearAllSituations(actorId);
+        assignments.Save();
+        assignments.SaveSituations();
+        Tailor::Preview::TailorPreviewSession::GetSingleton().NotifyAppearanceChanged(actor);
+        handle = actor->GetHandle();
     }
-    // Do not cancel/restore a preview: Default Hair replaces its original too.
-    if (actor == GetTarget()) {
-        _cycleState.reset();
-        _previewState.reset();
-    }
-    assignments.ClearAssignment(actorId);
-    assignments.SetAssignedWig(actorId, {});
-    assignments.ClearAllSituations(actorId);
-    assignments.Save();
-    assignments.SaveSituations();
-    Tailor::Preview::TailorPreviewSession::GetSingleton().NotifyAppearanceChanged(actor);
-    ScheduleActorHairRetint(actor->GetHandle(), {1, 5, 12});
+    ScheduleActorHairRetint(handle, {1, 5, 12});
     logger::info("Default Hair: removed inventory wigs and cleared wig choices for {:08X}", actorId);
     return true;
 }
@@ -829,40 +930,60 @@ std::vector<WigEntry> WigManager::GetCycleWigs() const
 
 void WigManager::ConfirmCycle()
 {
-    std::lock_guard lock(_mutex);
-    const bool cycled = _cycleState.has_value();
-    _cycleState.reset();
-    logger::info("Wig cycling confirmed");
-    auto* target = GetTarget();
-    // Set makes the wig the assigned one: the wig that comes back when Sleep ends and no situation
-    // wig is due. Situation wigs never change it. Only a cycle's wig counts: the UI offers Set only
-    // on a cycle, and outside one the worn wig may be a situation wig.
-    if (cycled && target) {
-        if (const auto state = WigAssignments::GetSingleton().GetState(target->GetFormID())) {
-            WigAssignments::GetSingleton().SetAssignedWig(target->GetFormID(), state->currentWig);
+    RE::Actor* target = nullptr;
+    bool equipPlayer = false;
+    WigEntry playerWig{};
+    bool deferColor = false;
+    uint8_t cr = 0, cg = 0, cb = 0;
+    RE::ActorHandle targetHandle;
+    {
+        std::lock_guard lock(_mutex);
+        const bool cycled = _cycleState.has_value();
+        _cycleState.reset();
+        logger::info("Wig cycling confirmed");
+        target = GetTarget();
+        // Set makes the wig the assigned one: the wig that comes back when Sleep ends and no situation
+        // wig is due. Situation wigs never change it. Only a cycle's wig counts: the UI offers Set only
+        // on a cycle, and outside one the worn wig may be a situation wig.
+        if (cycled && target) {
+            if (const auto state = WigAssignments::GetSingleton().GetState(target->GetFormID())) {
+                WigAssignments::GetSingleton().SetAssignedWig(target->GetFormID(), state->currentWig);
+            }
+        }
+        WigAssignments::GetSingleton().Save();
+
+        if (target) {
+            auto state = WigAssignments::GetSingleton().GetState(target->GetFormID());
+            // Set is a wig action in Tailor: a wig the player took off in a menu goes back on.
+            if (target->IsPlayerRef() && _playerWigLeftOff && state && state->currentWig.formId != 0) {
+                equipPlayer = true;
+                playerWig = state->currentWig;
+            }
+            if (state && state->HasHairColor()) {
+                cr = static_cast<uint8_t>(state->hairColorR);
+                cg = static_cast<uint8_t>(state->hairColorG);
+                cb = static_cast<uint8_t>(state->hairColorB);
+                ApplyHairColor(target, cr, cg, cb);
+                deferColor = true;
+            }
+            targetHandle = target->GetHandle();
         }
     }
-    WigAssignments::GetSingleton().Save();
 
+    if (equipPlayer && target) {
+        EquipPlayerWig(target, playerWig);
+    }
     if (target) {
-        auto state = WigAssignments::GetSingleton().GetState(target->GetFormID());
-        // Set is a wig action in Tailor: a wig the player took off in a menu goes back on.
-        if (target->IsPlayerRef() && _playerWigLeftOff && state && state->currentWig.formId != 0) EquipPlayerWig(target, state->currentWig);
-        if (state && state->HasHairColor()) {
-            auto handle = target->GetHandle();
-            auto cr = static_cast<uint8_t>(state->hairColorR);
-            auto cg = static_cast<uint8_t>(state->hairColorG);
-            auto cb = static_cast<uint8_t>(state->hairColorB);
-            ApplyHairColor(target, cr, cg, cb);
-            DeferHairColor(handle, cr, cg, cb, 1);
+        if (deferColor) {
+            DeferHairColor(targetHandle, cr, cg, cb, 1);
         }
-        ScheduleActorHairRetint(target->GetHandle(), {1, 5, 12});
+        ScheduleActorHairRetint(targetHandle, {1, 5, 12});
     }
 }
 
 void WigManager::ConfirmCycle(OutfitSituation situation)
 {
-    std::lock_guard lock(_mutex);
+    std::unique_lock lock(_mutex);
     if (!_cycleState) return;
 
     auto* target = GetTarget();
@@ -873,6 +994,7 @@ void WigManager::ConfirmCycle(OutfitSituation situation)
 
     const auto wig = wigs[_cycleState->index];
     if (target->IsPlayerRef()) {
+        lock.unlock();
         ConfirmPlayerSituationCycle(target, situation, wig);
         return;
     }
@@ -889,17 +1011,19 @@ void WigManager::ConfirmCycle(OutfitSituation situation)
         assignments.SetAssignment(target->GetFormID(), worn->currentWig, worn->itemAdded);
 
     _cycleState.reset();
-    logger::info("Wig cycling confirmed for situation {} — '{}'", static_cast<int>(situation), wig.name);
+    logger::info("Wig cycling confirmed for situation {} - '{}'", static_cast<int>(situation), wig.name);
 
     // Apply correct wig for current situation (not necessarily the one just confirmed)
     const bool keepWigScreen = IsWigScreen(target);
+    lock.unlock();
+
     SituationHandler::GetSingleton()->ForceApplyForSituation(target);
     if (keepWigScreen) SetWigScreen(true);
 
     // Re-apply hair color
     auto state = assignments.GetState(target->GetFormID());
+    auto handle = target->GetHandle();
     if (state && state->HasHairColor()) {
-        auto handle = target->GetHandle();
         auto cr = static_cast<uint8_t>(state->hairColorR);
         auto cg = static_cast<uint8_t>(state->hairColorG);
         auto cb = static_cast<uint8_t>(state->hairColorB);
@@ -907,36 +1031,49 @@ void WigManager::ConfirmCycle(OutfitSituation situation)
         DeferHairColor(handle, cr, cg, cb, 1);
     }
 
-    ScheduleActorHairRetint(target->GetHandle(), {1, 5, 12});
+    ScheduleActorHairRetint(handle, {1, 5, 12});
 }
 
 void WigManager::CancelCycle()
 {
-    std::lock_guard lock(_mutex);
-    if (!_cycleState) {
-        return;
+    bool hasTarget = false;
+    bool deferColor = false;
+    uint8_t cr = 0, cg = 0, cb = 0;
+    RE::ActorHandle handle;
+    {
+        std::lock_guard lock(_mutex);
+        if (!_cycleState) {
+            return;
+        }
+
+        auto* target = GetTarget();
+        if (target) {
+            if (_cycleState->hadOriginal && _cycleState->originalWig.Resolve()) {
+                if (!EquipWig(target, _cycleState->originalWig)) return;
+            } else {
+                if (!ResetWig(target)) return;
+            }
+            hasTarget = true;
+            handle = target->GetHandle();
+            auto state = WigAssignments::GetSingleton().GetState(target->GetFormID());
+            if (state && state->HasHairColor()) {
+                cr = static_cast<uint8_t>(state->hairColorR);
+                cg = static_cast<uint8_t>(state->hairColorG);
+                cb = static_cast<uint8_t>(state->hairColorB);
+                ApplyHairColor(target, cr, cg, cb);
+                deferColor = true;
+            }
+        }
+
+        _cycleState.reset();
     }
 
-    auto* target = GetTarget();
-    if (target) {
-        if (_cycleState->hadOriginal && _cycleState->originalWig.Resolve()) {
-            if (!EquipWig(target, _cycleState->originalWig)) return;
-        } else {
-            if (!ResetWig(target)) return;
-        }
-        auto state = WigAssignments::GetSingleton().GetState(target->GetFormID());
-        if (state && state->HasHairColor()) {
-            auto handle = target->GetHandle();
-            auto cr = static_cast<uint8_t>(state->hairColorR);
-            auto cg = static_cast<uint8_t>(state->hairColorG);
-            auto cb = static_cast<uint8_t>(state->hairColorB);
-            ApplyHairColor(target, cr, cg, cb);
+    if (hasTarget) {
+        if (deferColor) {
             DeferHairColor(handle, cr, cg, cb, 1);
         }
-        ScheduleActorHairRetint(target->GetHandle(), {1, 5, 12});
+        ScheduleActorHairRetint(handle, {1, 5, 12});
     }
-
-    _cycleState.reset();
     logger::info("Wig cycling cancelled");
 }
 
@@ -985,29 +1122,42 @@ bool WigManager::PreviewWig(RE::Actor* actor, const WigEntry& wig)
 
 void WigManager::EndPreview()
 {
-    std::lock_guard lock(_mutex);
-    if (!_previewState) return;
+    bool hasTarget = false;
+    bool deferColor = false;
+    uint8_t cr = 0, cg = 0, cb = 0;
+    RE::ActorHandle handle;
+    {
+        std::lock_guard lock(_mutex);
+        if (!_previewState) return;
 
-    auto* target = GetTarget();
-    if (target) {
-        if (_previewState->hadOriginal && _previewState->originalWig.Resolve()) {
-            if (!EquipWig(target, _previewState->originalWig)) return;
-        } else {
-            if (!ResetWig(target)) return;
+        auto* target = GetTarget();
+        if (target) {
+            if (_previewState->hadOriginal && _previewState->originalWig.Resolve()) {
+                if (!EquipWig(target, _previewState->originalWig)) return;
+            } else {
+                if (!ResetWig(target)) return;
+            }
+            hasTarget = true;
+            handle = target->GetHandle();
+            auto state = WigAssignments::GetSingleton().GetState(target->GetFormID());
+            if (state && state->HasHairColor()) {
+                cr = static_cast<uint8_t>(state->hairColorR);
+                cg = static_cast<uint8_t>(state->hairColorG);
+                cb = static_cast<uint8_t>(state->hairColorB);
+                ApplyHairColor(target, cr, cg, cb);
+                deferColor = true;
+            }
         }
-        auto state = WigAssignments::GetSingleton().GetState(target->GetFormID());
-        if (state && state->HasHairColor()) {
-            auto handle = target->GetHandle();
-            auto cr = static_cast<uint8_t>(state->hairColorR);
-            auto cg = static_cast<uint8_t>(state->hairColorG);
-            auto cb = static_cast<uint8_t>(state->hairColorB);
-            ApplyHairColor(target, cr, cg, cb);
-            DeferHairColor(handle, cr, cg, cb, 1);
-        }
-        ScheduleActorHairRetint(target->GetHandle(), {1, 5, 12});
+
+        _previewState.reset();
     }
 
-    _previewState.reset();
+    if (hasTarget) {
+        if (deferColor) {
+            DeferHairColor(handle, cr, cg, cb, 1);
+        }
+        ScheduleActorHairRetint(handle, {1, 5, 12});
+    }
     logger::info("Preview ended");
 }
 
@@ -1055,7 +1205,18 @@ std::vector<ModWigList> WigManager::ScanAllModWigs() const
         const char* fullName = armor->GetFullName();
         if (!fullName || fullName[0] == '\0') continue;
 
-        auto* file = armor->GetFile(0);
+        const auto id = armor->GetFormID();
+        if (id == 0 || armor->IsDynamicForm()) continue;
+
+        const bool isLightForm =
+            ((id & 0xFF000000u) == 0xFE000000u) &&
+            (!REL::Module::IsVR() ||
+             RE::TESDataHandler::HasValidVRCompiledFileCollection(
+                 RE::TESDataHandler::GetVRCompiledFileCollection(false)));
+        const auto* file = isLightForm
+            ? dataHandler->LookupLoadedLightModByIndex(static_cast<std::uint16_t>((id >> 12) & 0xFFFu))
+            : dataHandler->LookupLoadedModByIndex(static_cast<std::uint8_t>(id >> 24));
+        if (!file) file = armor->GetFile(0);
         if (!file) continue;
 
         std::string pluginName(file->GetFilename());
@@ -1064,7 +1225,7 @@ std::vector<ModWigList> WigManager::ScanAllModWigs() const
         matched++;
 
         InventoryWig wig;
-        wig.formId = armor->GetLocalFormID();
+        wig.formId = isLightForm ? (id & 0xFFFu) : (id & 0xFFFFFFu);
         wig.plugin = std::move(pluginName);
         wig.name = SanitizeUtf8(fullName);
 
@@ -1107,7 +1268,7 @@ void WigManager::DeferHairColor(RE::ActorHandle handle, uint8_t r, uint8_t g, ui
 void WigManager::ScheduleHairColorDefers(RE::ActorHandle handle, uint8_t r, uint8_t g, uint8_t b,
                                           std::initializer_list<int32_t> delays)
 {
-    auto actorPtr = handle.get();
+    auto actorPtr = std::as_const(handle).get();
     RE::FormID actorId = actorPtr ? actorPtr->GetFormID() : 0;
     uint32_t gen = 0;
     if (actorId) {
@@ -1146,7 +1307,7 @@ void WigManager::ScheduleHairColorDefers(RE::ActorHandle handle, uint8_t r, uint
 
 void WigManager::ScheduleActorHairRetint(RE::ActorHandle handle, std::initializer_list<int32_t> delays)
 {
-    auto actorPtr = handle.get();
+    auto actorPtr = std::as_const(handle).get();
     RE::FormID actorId = actorPtr ? actorPtr->GetFormID() : 0;
     uint32_t gen = 0;
     if (actorId) {
@@ -1371,7 +1532,7 @@ void WigManager::RetintNearbyActors(RE::Actor* except)
         return;
     }
 
-    for (auto& handle : processLists->highActorHandles) {
+    for (const auto& handle : processLists->highActorHandles) {
         auto ptr = handle.get();
         if (!ptr) {
             continue;
@@ -1528,7 +1689,7 @@ void WigManager::EndHairColorPreview(bool retint)
         return;
     }
     // Their saved color if they have one, else their own: what ResolveHairTint gives without a preview.
-    if (auto actor = handle.get()) {
+    if (auto actor = std::as_const(handle).get()) {
         RetintActorHair(actor.get());
     }
 }

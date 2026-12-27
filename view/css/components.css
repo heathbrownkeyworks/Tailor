@@ -1078,6 +1078,7 @@ html[data-ml-input="gamepad"] .brand small { display: none; }
 
 /* ── Help badge ───────────────────────────────────────────────────────── */
 .help {
+    flex: none;
     width: 24px;
     height: 24px;
     border-radius: 50%;
@@ -1709,7 +1710,7 @@ ls-theme-select.is-locked .step:disabled { opacity: .45; }
     color: var(--ls-gold-ink);
 }
 .hotkey-key.is-armed {
-    min-width: 210px;
+    min-width: 136px;
     box-shadow: var(--tl-ring);
     color: var(--tl-ink);
 }

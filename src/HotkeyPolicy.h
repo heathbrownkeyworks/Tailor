@@ -63,6 +63,16 @@ namespace Tailor::Hotkey
     [[nodiscard]] inline Decision Decide(const Request& request, std::uint32_t currentModifierScan,
         std::uint32_t currentActivateScan, std::uint32_t requestedScan, std::string_view usedBy)
     {
+        if (request.modifier == "none" && request.keyCode == 0) {
+            return Decision{
+                currentActivateScan == 0 ? Verdict::Same : Verdict::Apply,
+                0,
+                0,
+                "None",
+                {}
+            };
+        }
+
         Decision decision{ Verdict::Apply, ModifierScan(request.modifier), requestedScan,
             KeyName(request.keyCode, requestedScan), {} };
 

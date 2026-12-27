@@ -1,4 +1,5 @@
 #include "wig/WigManager.h"
+#include "DelayedTask.h"
 #include "api/ModOverrides.h"
 #include "compat/SceneCompat.h"
 #include "events/SituationHandler.h"
@@ -10,8 +11,10 @@
 #include "preview/TailorPreviewSession.h"
 #include "ui/TailorUI.h"
 
+#include <atomic>
 #include <chrono>
-#include <thread>
+#include <exception>
+#include <memory>
 
 namespace
 {
@@ -70,30 +73,40 @@ bool WigManager::EquipPlayerWig(RE::Actor* player, const WigEntry& wig)
         logger::warn("Failed to resolve wig '{}' from plugin '{}'", wig.name, wig.plugin);
         return false;
     }
-    std::lock_guard lock(_mutex);
-    const auto wigChange = _wigRecovery.BeginChange(player->GetFormID());
-    _playerWigLeftOff = false;  // Tailor changing the wig ends the player's choice to leave it off
-    auto& assignments = WigAssignments::GetSingleton();
-    auto& wardrobe = Tailor::Player::PlayerWardrobe::GetSingleton();
-    const auto existing = assignments.GetState(player->GetFormID());
-    auto* oldArmor = existing ? existing->currentWig.Resolve() : nullptr;
-    const bool wigScreen = _wigScreen && player->GetHandle() == _headwearActor;
-    if (wigScreen && !_headwearPreview.Hide(player, oldArmor ? oldArmor : armor)) return false;
-    // A helmet or hood wins: the wig is kept for when the headgear comes off. A library wig of the
-    // player's own does not, unless it is part of the outfit they wear: Tailor's wig takes its place.
-    const bool hidden = !wigScreen && Tailor::Wigs::OutfitHidesWig(player, armor, oldArmor, PlayerNotHeadgear());
-    if (!wigScreen && !hidden && oldArmor == armor && wardrobe.State().keptWig == armor->GetFormID() &&
-        player->GetWornArmor(armor->GetFormID())) {
-        return true;  // already on: nothing to rebuild
+    bool hidden = false;
+    bool worn = false;
+    bool needRetint = false;
+    RE::ActorHandle handle;
+    {
+        std::lock_guard lock(_mutex);
+        const auto wigChange = _wigRecovery.BeginChange(player->GetFormID());
+        _playerWigLeftOff = false;  // Tailor changing the wig ends the player's choice to leave it off
+        _playerWigTakenOffInMenuPending = false;
+        auto& assignments = WigAssignments::GetSingleton();
+        auto& wardrobe = Tailor::Player::PlayerWardrobe::GetSingleton();
+        const auto existing = assignments.GetState(player->GetFormID());
+        auto* oldArmor = existing ? existing->currentWig.Resolve() : nullptr;
+        const bool wigScreen = _wigScreen && player->GetHandle() == _headwearActor;
+        if (wigScreen && !_headwearPreview.Hide(player, oldArmor ? oldArmor : armor)) return false;
+        // A helmet or hood wins: the wig is kept for when the headgear comes off. A library wig of the
+        // player's own does not, unless it is part of the outfit they wear: Tailor's wig takes its place.
+        hidden = !wigScreen && Tailor::Wigs::OutfitHidesWig(player, armor, oldArmor, PlayerNotHeadgear());
+        if (!wigScreen && !hidden && oldArmor == armor && wardrobe.State().keptWig == armor->GetFormID() &&
+            player->GetWornArmor(armor->GetFormID())) {
+            return true;  // already on: nothing to rebuild
+        }
+        if (auto* npc = player->GetActorBase()) EnsureArmorAddonRace(armor, npc->GetRace(), npc->GetSex());
+        worn = wardrobe.SetWig(player, armor, !hidden);
+        assignments.SetAssignment(player->GetFormID(), wig, false);
+        Tailor::Player::RefreshPlayerModel(player);
+        Tailor::Preview::TailorPreviewSession::GetSingleton().NotifyAppearanceChanged(player);
+        const auto state = assignments.GetState(player->GetFormID());
+        needRetint = state && state->HasHairColor();
+        handle = player->GetHandle();
     }
-    if (auto* npc = player->GetActorBase()) EnsureArmorAddonRace(armor, npc->GetRace(), npc->GetSex());
-    const bool worn = wardrobe.SetWig(player, armor, !hidden);
-    assignments.SetAssignment(player->GetFormID(), wig, false);
-    Tailor::Player::RefreshPlayerModel(player);
-    Tailor::Preview::TailorPreviewSession::GetSingleton().NotifyAppearanceChanged(player);
-    if (const auto state = assignments.GetState(player->GetFormID()); state && state->HasHairColor()) {
+    if (needRetint) {
         // A new wig model arrives in the player's own color; Tailor's tint follows it.
-        ScheduleActorHairRetint(player->GetHandle(), {0, 1, 5});
+        ScheduleActorHairRetint(handle, {0, 1, 5});
     }
     logger::info("Assigned wig '{}' to the player ({})", wig.name, hidden ? "waiting under headgear" : worn ? "worn" : "refused");
     return hidden || worn;
@@ -104,6 +117,7 @@ bool WigManager::ResetPlayerWig(RE::Actor* player)
     std::lock_guard lock(_mutex);
     const auto wigChange = _wigRecovery.BeginChange(player->GetFormID());
     _playerWigLeftOff = false;
+    _playerWigTakenOffInMenuPending = false;
     Tailor::Player::PlayerWardrobe::GetSingleton().RemoveWig(player);
     WigAssignments::GetSingleton().ClearAssignment(player->GetFormID());
     Tailor::Player::RefreshPlayerModel(player);
@@ -114,28 +128,37 @@ bool WigManager::ResetPlayerWig(RE::Actor* player)
 
 void WigManager::ReEquipPlayerWig(RE::Actor* player)
 {
-    std::lock_guard lock(_mutex);
+    std::unique_lock lock(_mutex);
     const auto state = WigAssignments::GetSingleton().GetState(player->GetFormID());
     if (!state) return;
     // A wig the player took off stays off through outfit changes.
     if (state->currentWig.formId != 0 && !_playerWigLeftOff) {
+        const auto wig = state->currentWig;
+        lock.unlock();
         // A dormant wig (its plugin missing) doesn't go on, and EquipPlayerWig already says so.
-        if (EquipPlayerWig(player, state->currentWig)) {
-            logger::info("Reconciled the player's wig '{}' with headgear after an outfit change", state->currentWig.name);
+        if (EquipPlayerWig(player, wig)) {
+            logger::info("Reconciled the player's wig '{}' with headgear after an outfit change", wig.name);
         }
     } else if (state->HasHairColor()) {
+        const auto handle = player->GetHandle();
+        lock.unlock();
         // The player's own hair shows; Tailor's tint goes back on it after the model changes.
-        ScheduleActorHairRetint(player->GetHandle(), {0, 1, 5});
+        ScheduleActorHairRetint(handle, {0, 1, 5});
     }
 }
 
 void WigManager::ConfirmPlayerSituationCycle(RE::Actor* player, OutfitSituation situation, const WigEntry& wig)
 {
+    CycleState original{};
+    {
+        std::lock_guard lock(_mutex);
+        if (!_cycleState) return;
+        original = *_cycleState;
+        _cycleState.reset();
+    }
     // The wig from before the Hair Dresser comes back first, so a situation with no wig keeps
     // it; then the current situation decides, as for NPCs.
     auto& assignments = WigAssignments::GetSingleton();
-    const auto original = *_cycleState;
-    _cycleState.reset();
     const auto worn = assignments.GetState(player->GetFormID());
     assignments.AssignSituation(player->GetFormID(), situation, wig);
     // AssignSituation forgets the current wig; keep the tried one tracked so the restore
@@ -185,51 +208,59 @@ void WigManager::SchedulePlayerHairRetint()
 bool WigManager::ResetPlayerToDefaultHair(RE::Actor* player)
 {
     if (!Tailor::Player::CanDress(player)) return false;
-    std::lock_guard lock(_mutex);
-    const auto playerId = player->GetFormID();
-    const auto wigChange = _wigRecovery.BeginChange(playerId);
-    auto& assignments = WigAssignments::GetSingleton();
-    // Every wig NPC Default Hair finds: Add Wigs' detection, the library, the player's wig
-    // choices and the wigs of a cycle or preview still open.
-    std::vector<std::uint32_t> wigForms;
-    const auto remember = [&](const WigEntry& entry) {
-        if (auto* armor = entry.Resolve()) wigForms.push_back(armor->GetFormID());
-    };
-    for (const auto& mod : ScanAllModWigs()) {
-        for (const auto& wig : mod.wigs) remember({wig.formId, wig.plugin, wig.name});
+    bool needRetint = false;
+    RE::ActorHandle handle;
+    {
+        std::lock_guard lock(_mutex);
+        const auto playerId = player->GetFormID();
+        const auto wigChange = _wigRecovery.BeginChange(playerId);
+        _playerWigTakenOffInMenuPending = false;
+        auto& assignments = WigAssignments::GetSingleton();
+        // Every wig NPC Default Hair finds: Add Wigs' detection, the library, the player's wig
+        // choices and the wigs of a cycle or preview still open.
+        std::vector<std::uint32_t> wigForms;
+        const auto remember = [&](const WigEntry& entry) {
+            if (auto* armor = entry.Resolve()) wigForms.push_back(armor->GetFormID());
+        };
+        for (const auto& mod : ScanAllModWigs()) {
+            for (const auto& wig : mod.wigs) remember({wig.formId, wig.plugin, wig.name});
+        }
+        for (std::size_t i = 0; i < kCategoryCount; ++i) {
+            for (const auto& wig : WigLibrary::GetSingleton().GetCategory(static_cast<WigCategory>(i))) remember(wig);
+        }
+        if (const auto state = assignments.GetState(playerId)) remember(state->currentWig);
+        for (const auto situation : {OutfitSituation::Adventuring, OutfitSituation::Town,
+                OutfitSituation::Home, OutfitSituation::Sleep}) {
+            remember(assignments.GetSituationWig(playerId, situation));
+        }
+        if (_cycleState) {
+            remember(_cycleState->originalWig);
+            for (const auto& wig : _cycleState->wigs) remember(wig);
+        }
+        if (_previewState) remember(_previewState->originalWig);
+        // Wigs the player owns stay in the inventory; only Tailor's copies go back.
+        if (!Tailor::Player::PlayerWardrobe::GetSingleton().RemoveWigs(player, wigForms)) {
+            logger::warn("Default Hair: a wig stayed on the player");
+            return false;
+        }
+        // Default Hair replaces the original of a cycle or preview too.
+        _cycleState.reset();
+        _previewState.reset();
+        _playerWigLeftOff = false;
+        assignments.ClearAssignment(playerId);
+        assignments.SetAssignedWig(playerId, {});
+        assignments.ClearAllSituations(playerId);
+        Tailor::Player::RefreshPlayerModel(player);
+        Tailor::Preview::TailorPreviewSession::GetSingleton().NotifyAppearanceChanged(player);
+        const auto state = assignments.GetState(playerId);
+        needRetint = state && state->HasHairColor();
+        handle = player->GetHandle();
     }
-    for (std::size_t i = 0; i < kCategoryCount; ++i) {
-        for (const auto& wig : WigLibrary::GetSingleton().GetCategory(static_cast<WigCategory>(i))) remember(wig);
-    }
-    if (const auto state = assignments.GetState(playerId)) remember(state->currentWig);
-    for (const auto situation : {OutfitSituation::Adventuring, OutfitSituation::Town,
-            OutfitSituation::Home, OutfitSituation::Sleep}) {
-        remember(assignments.GetSituationWig(playerId, situation));
-    }
-    if (_cycleState) {
-        remember(_cycleState->originalWig);
-        for (const auto& wig : _cycleState->wigs) remember(wig);
-    }
-    if (_previewState) remember(_previewState->originalWig);
-    // Wigs the player owns stay in the inventory; only Tailor's copies go back.
-    if (!Tailor::Player::PlayerWardrobe::GetSingleton().RemoveWigs(player, wigForms)) {
-        logger::warn("Default Hair: a wig stayed on the player");
-        return false;
-    }
-    // Default Hair replaces the original of a cycle or preview too.
-    _cycleState.reset();
-    _previewState.reset();
-    _playerWigLeftOff = false;
-    assignments.ClearAssignment(playerId);
-    assignments.SetAssignedWig(playerId, {});
-    assignments.ClearAllSituations(playerId);
     // Default Hair doesn't reach ForceApplyForSituation: with no outfit situations left either, their state ends here.
     auto* situations = SituationHandler::GetSingleton();
     if (!situations->PlayerHasSituations()) situations->ForgetPlayerSituationState();
-    Tailor::Player::RefreshPlayerModel(player);
-    Tailor::Preview::TailorPreviewSession::GetSingleton().NotifyAppearanceChanged(player);
-    if (const auto state = assignments.GetState(playerId); state && state->HasHairColor()) {
-        ScheduleActorHairRetint(player->GetHandle(), {0, 1, 5});
+    if (needRetint) {
+        ScheduleActorHairRetint(handle, {0, 1, 5});
     }
     logger::info("Default Hair: took the player's wigs off and cleared their wig choices");
     return true;
@@ -246,7 +277,7 @@ void WigManager::QueuePlayerWigRecovery(RE::Actor* player, RE::FormID changedArm
         SceneCompat::GetSingleton().ShouldSuppressAutoDress(player)) {
         return;
     }
-    std::lock_guard lock(_mutex);
+    std::unique_lock lock(_mutex);
     const auto state = WigAssignments::GetSingleton().GetState(player->GetFormID());
     auto* armor = state ? state->currentWig.Resolve() : nullptr;
     if (!armor) return;
@@ -255,92 +286,193 @@ void WigManager::QueuePlayerWigRecovery(RE::Actor* player, RE::FormID changedArm
     const auto decision = Tailor::Player::DecidePlayerWigEvent(_playerWigLeftOff, equipped, wigChanged, otherLibraryWig, inMenu);
     if (decision.resume) {
         _playerWigLeftOff = false;
+        _playerWigTakenOffInMenuPending = false;
         logger::info("Wig recovery: the player put their wig back on; Tailor looks after it again");
     }
     if (decision.leaveOff) {
         _playerWigLeftOff = true;
+        _playerWigTakenOffInMenuPending = false;
         logger::info("Wig recovery: the player put on another library wig in a menu; Tailor's stays off until Tailor next changes it");
     }
     if (!decision.queue) return;
     const auto request = _wigRecovery.Queue(player->GetFormID(), armor->GetFormID());
-    if (!request) return;
+    if (!request) {
+        if (decision.takenOffInMenu && !_inPlayerWigAction && !_playerWigLeftOff &&
+            _wigRecovery.HasPending(player->GetFormID())) {
+            _playerWigTakenOffInMenuPending = true;
+        }
+        return;
+    }
+    const auto queuedRequest = *request;
+    const bool takenOffInMenu = decision.takenOffInMenu;
     logger::info("Wig recovery: queued the player's wig {:08X} from {} of armor {:08X} (token {}, in a menu {})",
-        armor->GetFormID(), eventName, changedArmorId, request->token, decision.takenOffInMenu);
+        armor->GetFormID(), eventName, changedArmorId, queuedRequest.token, takenOffInMenu);
+    lock.unlock();
+
     // Leave the equipment event stack first, as for NPCs.
-    SKSE::GetTaskInterface()->AddTask([this, request = *request, takenOffInMenu = decision.takenOffInMenu]() { RecoverPlayerWig(request, takenOffInMenu); });
+    const auto finishQueued = [this, queuedRequest]() {
+        std::lock_guard finishLock(_mutex);
+        if (_wigRecovery.IsCurrent(queuedRequest)) {
+            _playerWigTakenOffInMenuPending = false;
+        }
+        _wigRecovery.Finish(queuedRequest);
+    };
+    auto* tasks = SKSE::GetTaskInterface();
+    if (!tasks) {
+        finishQueued();
+        return;
+    }
+    try {
+        tasks->AddTask([this, queuedRequest, takenOffInMenu, finishQueued]() {
+            try {
+                RecoverPlayerWig(queuedRequest, takenOffInMenu);
+            } catch (const std::exception& e) {
+                logger::error("Wig recovery: uncaught exception in RecoverPlayerWig: {}", e.what());
+                finishQueued();
+            } catch (...) {
+                logger::error("Wig recovery: unknown exception in RecoverPlayerWig");
+                finishQueued();
+            }
+        });
+    } catch (const std::exception& e) {
+        logger::error("Wig recovery: failed to queue player wig recovery: {}", e.what());
+        finishQueued();
+    } catch (...) {
+        logger::error("Wig recovery: unknown error queueing player wig recovery");
+        finishQueued();
+    }
 }
 
 void WigManager::RecoverPlayerWig(Tailor::Wigs::WigRecoveryPolicy::Request request, bool takenOffInMenu)
 {
     auto* player = RE::PlayerCharacter::GetSingleton();
-    const bool inScene = player && !takenOffInMenu &&
+    const bool sceneActive = player &&
         !ModOverrides::GetSingleton().Contains(request.actorId) &&
         SceneCompat::GetSingleton().ShouldSuppressAutoDress(player);
-    std::lock_guard lock(_mutex);
-    if (!_wigRecovery.IsCurrent(request)) {
-        logger::info("Wig recovery: skipped stale token {} for the player", request.token);
-        return;
+    bool settlePutBack = false;
+    bool needRetint = false;
+    RE::ActorHandle playerHandle;
+    {
+        std::lock_guard lock(_mutex);
+        if (!_wigRecovery.IsCurrent(request)) {
+            logger::info("Wig recovery: skipped stale token {} for the player", request.token);
+            return;
+        }
+        takenOffInMenu = takenOffInMenu || std::exchange(_playerWigTakenOffInMenuPending, false);
+        if ((sceneActive && !takenOffInMenu) || _playerWigLeftOff) {
+            _wigRecovery.Finish(request);
+            return;
+        }
+        const auto state = WigAssignments::GetSingleton().GetState(request.actorId);
+        auto* armor = state ? state->currentWig.Resolve() : nullptr;
+        const bool sameAssignment = armor && armor->GetFormID() == request.wigFormId;
+        const bool dressable = Tailor::Player::CanDress(player);
+        // Tailor's own screens put the wig on and take it off while it is open.
+        const bool tailorOpen = TailorUI::GetSingleton().IsOpen() || SituationHandler::IsUnsafeRestoreMenuOpen();
+        const bool worn = dressable && armor && player->GetWornArmor(armor->GetFormID());
+        const bool headwear = dressable && armor && Tailor::Wigs::OutfitHidesWig(player, armor, nullptr, PlayerNotHeadgear());
+        // Still in the inventory: knocked off or taken off. Gone: dropped, sold, stored or given away.
+        const bool inInventory = armor && GetActorItemCount(player, armor) > 0;
+        switch (Tailor::Player::DecidePlayerWig(sameAssignment, dressable, tailorOpen, worn, headwear, takenOffInMenu, inInventory)) {
+        case Tailor::Player::PlayerWigAction::LeaveOff:
+            _playerWigLeftOff = true;
+            logger::info("Wig recovery: the player took their wig off or got rid of it in a menu; it stays off until Tailor next changes it");
+            break;
+        case Tailor::Player::PlayerWigAction::TakeOff: {
+            const bool prevAction = std::exchange(_inPlayerWigAction, true);
+            try {
+                Tailor::Player::PlayerWardrobe::GetSingleton().SetWig(player, armor, false);
+            } catch (...) {
+                _inPlayerWigAction = prevAction;
+                throw;
+            }
+            _inPlayerWigAction = prevAction;
+            Tailor::Player::RefreshPlayerModel(player);
+            logger::info("Wig recovery: headgear went on over the player's wig; the wig waits for it to come off");
+            break;
+        }
+        case Tailor::Player::PlayerWigAction::PutBack: {
+            if (auto* npc = player->GetActorBase()) EnsureArmorAddonRace(armor, npc->GetRace(), npc->GetSex());
+            const bool prevAction = std::exchange(_inPlayerWigAction, true);
+            bool putBack = false;
+            try {
+                putBack = Tailor::Player::PlayerWardrobe::GetSingleton().SetWig(player, armor, true);
+            } catch (...) {
+                _inPlayerWigAction = prevAction;
+                throw;
+            }
+            _inPlayerWigAction = prevAction;
+            Tailor::Player::RefreshPlayerModel(player);
+            if (state->HasHairColor()) {
+                needRetint = true;
+                playerHandle = player->GetHandle();
+            }
+            logger::info("Wig recovery: putting the player's wig back on after an outside change ({})", putBack ? "worn" : "refused");
+            settlePutBack = true;
+            break;
+        }
+        case Tailor::Player::PlayerWigAction::Skip:
+            logger::info("Wig recovery: skipped the player's wig (sameAssignment={}, dressable={}, tailorOpen={}, worn={}, headwear={}, inInventory={})",
+                sameAssignment, dressable, tailorOpen, worn, headwear, inInventory);
+            break;
+        }
+        if (!settlePutBack) {
+            _wigRecovery.Finish(request);
+            return;
+        }
     }
-    if (inScene) {
-        _wigRecovery.Finish(request);
-        return;
+
+    if (needRetint) {
+        ScheduleActorHairRetint(playerHandle, {0, 1, 5});
     }
-    const auto state = WigAssignments::GetSingleton().GetState(request.actorId);
-    auto* armor = state ? state->currentWig.Resolve() : nullptr;
-    const bool sameAssignment = armor && armor->GetFormID() == request.wigFormId;
-    const bool dressable = Tailor::Player::CanDress(player);
-    // Tailor's own screens put the wig on and take it off while it is open.
-    const bool tailorOpen = TailorUI::GetSingleton().IsOpen();
-    const bool worn = dressable && armor && player->GetWornArmor(armor->GetFormID());
-    const bool headwear = dressable && armor && Tailor::Wigs::OutfitHidesWig(player, armor, nullptr, PlayerNotHeadgear());
-    // Still in the inventory: knocked off or taken off. Gone: dropped, sold, stored or given away.
-    const bool inInventory = armor && GetActorItemCount(player, armor) > 0;
-    switch (Tailor::Player::DecidePlayerWig(sameAssignment, dressable, tailorOpen, worn, headwear, takenOffInMenu, inInventory)) {
-    case Tailor::Player::PlayerWigAction::LeaveOff:
-        _playerWigLeftOff = true;
-        logger::info("Wig recovery: the player took their wig off or got rid of it in a menu; it stays off until Tailor next changes it");
-        break;
-    case Tailor::Player::PlayerWigAction::TakeOff:
-        Tailor::Player::PlayerWardrobe::GetSingleton().SetWig(player, armor, false);
-        Tailor::Player::RefreshPlayerModel(player);
-        logger::info("Wig recovery: headgear went on over the player's wig; the wig waits for it to come off");
-        break;
-    case Tailor::Player::PlayerWigAction::PutBack: {
-        const bool putBack = Tailor::Player::PlayerWardrobe::GetSingleton().SetWig(player, armor, true);
-        Tailor::Player::RefreshPlayerModel(player);
-        if (state->HasHairColor()) ScheduleActorHairRetint(player->GetHandle(), {0, 1, 5});
-        logger::info("Wig recovery: putting the player's wig back on after an outside change ({})", putBack ? "worn" : "refused");
-        // Keep the request pending while the equip settles, as for NPCs: an immediate
-        // unequip caused by this repair is absorbed rather than fought.
-        std::thread([this, request]() {
-            std::this_thread::sleep_for(std::chrono::seconds(1));
-            SKSE::GetTaskInterface()->AddTask([this, request]() {
-                std::lock_guard finishLock(_mutex);
-                if (!_wigRecovery.IsCurrent(request)) return;
-                if (auto* player = RE::PlayerCharacter::GetSingleton(); Tailor::Player::CanDress(player)) {
-                    if (player->GetWornArmor(request.wigFormId)) {
-                        logger::info("Wig recovery: restored the player's wig {:08X}", request.wigFormId);
-                    } else {
-                        logger::warn("Wig recovery: the player's wig {:08X} is still unequipped; no repeated repair", request.wigFormId);
-                    }
+
+    // Keep the request pending while the equip settles, as for NPCs: an immediate
+    // unequip caused by this repair is absorbed rather than fought.
+    auto armed = std::make_shared<std::atomic_bool>(true);
+    std::shared_ptr<void> finishGuard(nullptr, [this, request, armed](void*) {
+        if (!armed->load(std::memory_order_acquire)) return;
+        try {
+            std::lock_guard finishLock(_mutex);
+            if (_wigRecovery.IsCurrent(request)) {
+                _playerWigTakenOffInMenuPending = false;
+            }
+            _wigRecovery.Finish(request);
+        } catch (...) {
+        }
+    });
+    Tailor::Delayed::AddTask(std::chrono::seconds(1), [this, request, armed, finishGuard]() {
+        std::lock_guard finishLock(_mutex);
+        if (!_wigRecovery.IsCurrent(request)) {
+            armed->store(false, std::memory_order_release);
+            return;
+        }
+        const bool menuTakenOff = std::exchange(_playerWigTakenOffInMenuPending, false);
+        if (auto* currentPlayer = RE::PlayerCharacter::GetSingleton(); Tailor::Player::CanDress(currentPlayer)) {
+            if (currentPlayer->GetWornArmor(request.wigFormId)) {
+                logger::info("Wig recovery: restored the player's wig {:08X}", request.wigFormId);
+            } else if (menuTakenOff) {
+                const auto state = WigAssignments::GetSingleton().GetState(request.actorId);
+                auto* armor = state ? state->currentWig.Resolve() : nullptr;
+                const bool sameWig = armor && armor->GetFormID() == request.wigFormId;
+                const bool inInventory = sameWig && GetActorItemCount(currentPlayer, armor) > 0;
+                const bool headwear = sameWig && Tailor::Wigs::OutfitHidesWig(currentPlayer, armor, nullptr, PlayerNotHeadgear());
+                if (sameWig && (!inInventory || !headwear)) {
+                    _playerWigLeftOff = true;
+                    logger::info("Wig recovery: the player took their wig off or got rid of it in a menu during settle; it stays off until Tailor next changes it");
                 }
-                _wigRecovery.Finish(request);
-            });
-        }).detach();
-        return;
-    }
-    case Tailor::Player::PlayerWigAction::Skip:
-        logger::info("Wig recovery: skipped the player's wig (sameAssignment={}, dressable={}, tailorOpen={}, worn={}, headwear={}, inInventory={})",
-            sameAssignment, dressable, tailorOpen, worn, headwear, inInventory);
-        break;
-    }
-    _wigRecovery.Finish(request);
+            } else {
+                logger::warn("Wig recovery: the player's wig {:08X} is still unequipped; no repeated repair", request.wigFormId);
+            }
+        }
+        _wigRecovery.Finish(request);
+        armed->store(false, std::memory_order_release);
+    });
 }
 
 void WigManager::ReconcilePlayerWig()
 {
     auto* player = RE::PlayerCharacter::GetSingleton();
-    if (!Tailor::Player::CanDress(player)) return;
+    if (!Tailor::Player::CanDress(player) || SituationHandler::IsUnsafeRestoreMenuOpen()) return;
     if (!ModOverrides::GetSingleton().Contains(player->GetFormID()) &&
         SceneCompat::GetSingleton().ShouldSuppressAutoDress(player)) {
         return;
@@ -356,9 +488,16 @@ void WigManager::ReconcilePlayerWig()
         if (npc) EnsureArmorAddonRace(armor, race, npc->GetSex());
         const bool worn = player->GetWornArmor(armor->GetFormID()) != nullptr;
         if (worn && !hadModel && race && armor->GetArmorAddon(race)) Tailor::Player::RefreshPlayerModel(player);
-        // The save holds what the player wore. A load ends the player's choice to leave the wig
-        // off, so only a wig that is off with no headgear over it goes back on.
-        if (!worn && !Tailor::Wigs::OutfitHidesWig(player, armor, nullptr, PlayerNotHeadgear())) EquipPlayerWig(player, state->currentWig);
+        // The save holds what the player wore. A load ends the player's prior choice to leave the wig
+        // off (cleared in ClearHeadwearForGameLoad), but respect an unequip done during a deferred settle.
+        bool leftOff = false;
+        {
+            std::lock_guard lock(_mutex);
+            leftOff = _playerWigLeftOff;
+        }
+        if (!leftOff && !worn && !Tailor::Wigs::OutfitHidesWig(player, armor, nullptr, PlayerNotHeadgear())) {
+            EquipPlayerWig(player, state->currentWig);
+        }
     }
     SchedulePlayerHairRetint();
 }

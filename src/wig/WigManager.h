@@ -189,6 +189,8 @@ private:
     bool _wigScreen = false;
     // The player took their wig off in an inventory menu; it stays off until Tailor next changes it.
     bool _playerWigLeftOff = false;
+    bool _playerWigTakenOffInMenuPending = false;
+    bool _inPlayerWigAction = false;
     struct PendingHeadwear
     {
         Tailor::Wigs::HeadwearPreview headwear;

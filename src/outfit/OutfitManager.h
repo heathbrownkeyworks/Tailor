@@ -38,7 +38,8 @@ public:
     // their situation's outfit, else the regular outfit, else Own Gear.
     void        RedressPlayer();
     // After a load: redress only when the assignments now call for another outfit.
-    void        ReconcilePlayerAfterLoad();
+    // Returns false when deferred to the poll (which also reconciles the player's wig).
+    bool        ReconcilePlayerAfterLoad();
     // Redress the player only when their assignments now call for another outfit than the one worn.
     void        ReconcilePlayer();
     // Whether the player wears this outfit with pieces it no longer has: it was edited, in another

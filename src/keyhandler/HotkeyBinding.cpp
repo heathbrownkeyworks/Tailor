@@ -23,6 +23,13 @@ namespace Tailor::Hotkey
             _handle = INVALID_REGISTRATION_HANDLE;
         }
 
+        if (activateScan == 0) {
+            _useModifier = false;
+            _modifierVK = 0;
+            logger::info("Hotkey: disabled (unbound)");
+            return;
+        }
+
         // Poll modifier key state instead of tracking press/release events.
         // Event-based tracking is unreliable: the console, other mods, or Windows
         // can consume the modifier UP event, leaving the flag permanently stuck.

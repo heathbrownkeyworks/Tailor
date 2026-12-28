@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <filesystem>
 #include <string>
 
 class Settings
@@ -26,7 +27,7 @@ public:
 private:
     Settings() = default;
 
-    void CreateDefaultINI(const std::string& path) const;
+    void CreateDefaultINI(const std::filesystem::path& path) const;
 
     uint32_t _modifierKey = 0x2A;  // LShift
     uint32_t _activateKey = 0x2D;  // X (Z is the Shout key)

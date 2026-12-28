@@ -1985,8 +1985,12 @@ void TailorUI::Initialize()
                 const bool saved = Settings::GetSingleton().SetHotkey(decision.modifierScan, decision.activateScan);
                 Tailor::Hotkey::Binding::GetSingleton().Bind(decision.modifierScan, decision.activateScan);
                 TailorUI::GetSingleton().SendSettings();
-                logger::info("tailorSetHotkey: {} + {} ({})", Tailor::Hotkey::ModifierName(decision.modifierScan),
-                    decision.key, saved ? "saved" : "not saved");
+                if (decision.activateScan == 0) {
+                    logger::info("tailorSetHotkey: disabled ({})", saved ? "saved" : "not saved");
+                } else {
+                    logger::info("tailorSetHotkey: {} + {} ({})", Tailor::Hotkey::ModifierName(decision.modifierScan),
+                        decision.key, saved ? "saved" : "not saved");
+                }
                 result = {{"ok", true}, {"saved", saved}};
                 break;
             }
@@ -2127,7 +2131,7 @@ void TailorUI::OnHostShown()
 {
     if (IsOpen()) return;
     if (!Tailor::Magelight::MagelightHost::GetSingleton().HasFocus()) {
-        // A pausing menu under the entry, or the game window out of the foreground. Said here: the host then hides
+        // A pausing menu under the entry, or UI mode already gone. Said here: the host then hides
         // the page it showed for the request, and that flash is all a player sees.
         logger::warn("TailorUI: not opening; {}", Tailor::Magelight::MagelightHost::GetSingleton().FocusProblem());
         return;
@@ -2240,19 +2244,38 @@ bool TailorUI::HasFocus() const
     return _isOpen && Tailor::Magelight::MagelightHost::GetSingleton().HasFocus();
 }
 
-// Every frame while Tailor is open (the Cursor Menu's AdvanceMovie hook), with or without a preview session: a game
-// window that lost the foreground, or a pausing menu over the page, closes Tailor once, as the ImGui host's frame did.
+// Every frame while Tailor is open (the Cursor Menu's AdvanceMovie hook), with or without a preview session:
+// losing UI mode or opening a pausing menu over the page closes Tailor once.
 // The close is queued, as the preview's is, since the hook runs inside the menu's update.
 void TailorUI::PollFocus()
 {
     if (!IsOpen() || HasFocus() || _focusCloseQueued.exchange(true)) return;
     const auto generation = OpenGeneration();
-    SKSE::GetTaskInterface()->AddTask([generation]() {
-        auto& ui = TailorUI::GetSingleton();
-        if (!ui.IsOpen() || ui.OpenGeneration() != generation) return;
-        logger::info("TailorUI: the game window or the page lost focus; closing");
-        ui.CloseForLifecycle(Tailor::Preview::EndReason::FocusLost);
-    });
+    auto* tasks = SKSE::GetTaskInterface();
+    if (!tasks) {
+        _focusCloseQueued.store(false);
+        return;
+    }
+    try {
+        tasks->AddTask([generation]() {
+            try {
+                auto& ui = TailorUI::GetSingleton();
+                if (!ui.IsOpen() || ui.OpenGeneration() != generation) return;
+                logger::info("TailorUI: the page lost focus; closing");
+                ui.CloseForLifecycle(Tailor::Preview::EndReason::FocusLost);
+            } catch (const std::exception& e) {
+                logger::error("TailorUI: uncaught exception closing after focus loss: {}", e.what());
+            } catch (...) {
+                logger::error("TailorUI: unknown exception closing after focus loss");
+            }
+        });
+    } catch (const std::exception& e) {
+        _focusCloseQueued.store(false);
+        logger::error("TailorUI: failed to queue focus-loss close: {}", e.what());
+    } catch (...) {
+        _focusCloseQueued.store(false);
+        logger::error("TailorUI: unknown error queueing focus-loss close");
+    }
 }
 
 void TailorUI::CancelTargetWork(Tailor::Preview::EndReason reason)
@@ -3031,12 +3054,19 @@ void TailorUI::SendSettings()
     const auto& settings = Settings::GetSingleton();
     // The page closes Tailor on the hotkey itself, since Magelight mutes the keyboard device for every other listener
     // while the page holds UI mode; the activate key goes as the virtual key the page's keydown carries.
-    const int activateVk = static_cast<int>(MapVirtualKeyA(settings.GetActivateKey(), MAPVK_VSC_TO_VK));
+    const auto activateScan = settings.GetActivateKey();
+    const auto winScan = (activateScan >= 0x80u && activateScan <= 0xFFu)
+        ? (0xE000u | (activateScan & 0x7Fu))
+        : activateScan;
+    const int activateVk = activateScan != 0
+        ? static_cast<int>(MapVirtualKeyA(winScan, MAPVK_VSC_TO_VK))
+        : 0;
     // The page also gets the chord's names, for Settings to show and to put on the brand line.
     auto hotkey = Tailor::Magelight::ToJson(Tailor::Magelight::MakeHotkey(settings.GetModifierKey(), activateVk,
         TailorAPI::IsHotkeyEnabled()));
-    hotkey["modifier"] = std::string(Tailor::Hotkey::ModifierName(settings.GetModifierKey()));
-    hotkey["key"] = Tailor::Hotkey::KeyName(activateVk, settings.GetActivateKey());
+    hotkey["modifier"] = activateScan == 0 ? std::string("none") : std::string(Tailor::Hotkey::ModifierName(settings.GetModifierKey()));
+    hotkey["key"] = activateScan == 0 ? std::string("None") : Tailor::Hotkey::KeyName(activateVk, activateScan);
+    hotkey["disabled"] = (activateScan == 0);
     bool fromLodestar = false;
     std::string lodestarTheme;
     float lodestarScale = 0.8f;

@@ -1,8 +1,55 @@
 #include "Settings.h"
 
 #include <Windows.h>
-#include <fstream>
+#include <algorithm>
 #include <filesystem>
+#include <fstream>
+#include <string_view>
+#include <vector>
+
+namespace
+{
+    std::string PathToUtf8(const std::filesystem::path& path)
+    {
+        const auto u8 = path.u8string();
+        return std::string(u8.begin(), u8.end());
+    }
+
+    std::filesystem::path ResolveIniPath()
+    {
+        std::vector<wchar_t> buf(MAX_PATH);
+        for (;;) {
+            const DWORD len = ::GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+            if (len == 0) break;
+            if (len < buf.size() - 1) {
+                return std::filesystem::path(std::wstring_view(buf.data(), len)).parent_path() /
+                    L"Data" / L"SKSE" / L"Plugins" / L"Tailor.ini";
+            }
+            if (buf.size() >= 32768) break;
+            buf.resize(std::min<std::size_t>(buf.size() * 2, 32768));
+        }
+        std::error_code ec;
+        return std::filesystem::absolute(std::filesystem::path(L"Data/SKSE/Plugins/Tailor.ini"), ec);
+    }
+
+    std::wstring AsciiToWide(std::string_view text)
+    {
+        std::wstring out;
+        out.reserve(text.size());
+        for (const unsigned char c : text) out.push_back(static_cast<wchar_t>(c));
+        return out;
+    }
+
+    std::string WideToAscii(std::wstring_view text)
+    {
+        std::string out;
+        out.reserve(text.size());
+        for (const wchar_t c : text) {
+            out.push_back(c < 0x80 ? static_cast<char>(c) : '?');
+        }
+        return out;
+    }
+}
 
 Settings& Settings::GetSingleton()
 {
@@ -12,46 +59,46 @@ Settings& Settings::GetSingleton()
 
 void Settings::Load()
 {
-    auto path = std::filesystem::path("Data/SKSE/Plugins/Tailor.ini");
+    const auto path = ResolveIniPath();
 
     // Only an INI that is really missing gets the defaults: one Tailor can't check is never written over.
     std::error_code error;
     if (!std::filesystem::exists(path, error) && !error) {
-        CreateDefaultINI(path.string());
+        CreateDefaultINI(path);
     } else if (error) {
-        logger::warn("Settings: could not check {} ({}); reading it as it is", path.string(), error.message());
+        logger::warn("Settings: could not check {} ({}); reading it as it is", PathToUtf8(path), error.message());
     }
 
-    auto file = path.string();
+    const auto file = path.wstring();
 
     _modifierKey = static_cast<uint32_t>(
-        GetPrivateProfileIntA("Hotkey", "ModifierKey", 0x2A, file.c_str()));
+        ::GetPrivateProfileIntW(L"Hotkey", L"ModifierKey", 0x2A, file.c_str()));
     _activateKey = static_cast<uint32_t>(
-        GetPrivateProfileIntA("Hotkey", "ActivateKey", 0x2D, file.c_str()));
+        ::GetPrivateProfileIntW(L"Hotkey", L"ActivateKey", 0x2D, file.c_str()));
 
-    // ModifierKey=0 means no modifier required
     if (_activateKey == 0) {
-        _activateKey = 0x2D;  // Fallback to X if invalid
-        logger::warn("Settings: ActivateKey was 0, defaulting to X (0x2D)");
+        logger::info("Settings: hotkey disabled (ActivateKey=0); open via Magelight mod list or Tailor power");
     }
 
-    _refreshMorphs = GetPrivateProfileIntA("Compatibility", "RefreshMorphs", 1, file.c_str()) != 0;
+    _refreshMorphs = ::GetPrivateProfileIntW(L"Compatibility", L"RefreshMorphs", 1, file.c_str()) != 0;
 
-    _grantPower = GetPrivateProfileIntA("Power", "GrantPower", 1, file.c_str()) != 0;
-    _controllerEnabled = GetPrivateProfileIntA("Controller", "Enabled", 1, file.c_str()) != 0;
-    char control[64]{};
+    _grantPower = ::GetPrivateProfileIntW(L"Power", L"GrantPower", 1, file.c_str()) != 0;
+    _controllerEnabled = ::GetPrivateProfileIntW(L"Controller", L"Enabled", 1, file.c_str()) != 0;
+    wchar_t control[64]{};
 
     // The controls are read as written; MagelightHost turns them into Magelight's GamepadConfig::bindings (HostPolicy.h,
     // which also says when a set is kept at the defaults). GlyphFamily is retired: the prompt glyphs follow Magelight
     // UI's own setting.
-    static constexpr std::array<const char*, 7> kControllerActions{
-        "Accept", "Cancel", "Secondary", "Tertiary", "PreviousTab", "NextTab", "ToggleCursor"};
+    static constexpr std::array<const wchar_t*, 7> kControllerActions{
+        L"Accept", L"Cancel", L"Secondary", L"Tertiary", L"PreviousTab", L"NextTab", L"ToggleCursor"};
     for (std::size_t i = 0; i < kControllerActions.size(); ++i) {
-        GetPrivateProfileStringA("Controller", kControllerActions[i], _controllerBindingNames[i].c_str(), control,
-            sizeof(control), file.c_str());
-        _controllerBindingNames[i] = control;
+        const auto fallback = AsciiToWide(_controllerBindingNames[i]);
+        ::GetPrivateProfileStringW(L"Controller", kControllerActions[i], fallback.c_str(), control,
+            static_cast<DWORD>(std::size(control)), file.c_str());
+        _controllerBindingNames[i] = WideToAscii(control);
     }
-    if (GetPrivateProfileStringA("Controller", "GlyphFamily", "", control, sizeof(control), file.c_str()) > 0)
+    if (::GetPrivateProfileStringW(L"Controller", L"GlyphFamily", L"", control,
+            static_cast<DWORD>(std::size(control)), file.c_str()) > 0)
         logger::info("Settings: [Controller] GlyphFamily is retired; the prompt glyphs follow Magelight UI's setting");
 
     logger::info("Settings: ModifierKey=0x{:02X}, ActivateKey=0x{:02X}, RefreshMorphs={}, GrantPower={}",
@@ -63,19 +110,19 @@ bool Settings::SetHotkey(uint32_t modifierScan, uint32_t activateScan)
     _modifierKey = modifierScan;
     _activateKey = activateScan;
 
-    // The profile API resolves a bare name against the Windows directory, so it gets the path made absolute against
-    // the current directory, the base Load's relative reads use.
-    const auto path = std::filesystem::absolute("Data/SKSE/Plugins/Tailor.ini");
+    const auto path = ResolveIniPath();
 
     // Only an INI that is really missing gets the defaults first; the two writes then add their values to a whole file.
     std::error_code error;
     if (!std::filesystem::exists(path, error) && !error) {
-        CreateDefaultINI(path.string());
+        CreateDefaultINI(path);
     }
 
-    const auto file = path.string();
-    const bool first = WritePrivateProfileStringA("Hotkey", "ModifierKey", std::to_string(modifierScan).c_str(), file.c_str()) != FALSE;
-    const bool second = WritePrivateProfileStringA("Hotkey", "ActivateKey", std::to_string(activateScan).c_str(), file.c_str()) != FALSE;
+    const auto file = path.wstring();
+    const auto modStr = std::to_wstring(modifierScan);
+    const auto actStr = std::to_wstring(activateScan);
+    const bool first = ::WritePrivateProfileStringW(L"Hotkey", L"ModifierKey", modStr.c_str(), file.c_str()) != FALSE;
+    const bool second = ::WritePrivateProfileStringW(L"Hotkey", L"ActivateKey", actStr.c_str(), file.c_str()) != FALSE;
     const bool written = first && second;
 
     logger::info("Settings: hotkey set to modifier 0x{:02X} + key 0x{:02X}; Tailor.ini {}", modifierScan, activateScan,
@@ -83,19 +130,19 @@ bool Settings::SetHotkey(uint32_t modifierScan, uint32_t activateScan)
     return written;
 }
 
-void Settings::CreateDefaultINI(const std::string& path) const
+void Settings::CreateDefaultINI(const std::filesystem::path& path) const
 {
     // Never over the player's INI, nor one Tailor can't check.
     std::error_code error;
     const bool missing = !std::filesystem::exists(path, error) && !error;
     if (!missing) {
-        logger::warn("Settings: not writing a default INI at {}; one is there, or it can't be checked", path);
+        logger::warn("Settings: not writing a default INI at {}; one is there, or it can't be checked", PathToUtf8(path));
         return;
     }
 
     std::ofstream file(path);
     if (!file.is_open()) {
-        logger::warn("Settings: Could not create default INI at {}", path);
+        logger::warn("Settings: Could not create default INI at {}", PathToUtf8(path));
         return;
     }
 
@@ -108,6 +155,7 @@ void Settings::CreateDefaultINI(const std::string& path) const
 ; Values are DirectX scan codes (decimal).
 ;
 ; Set ModifierKey=0 to use ActivateKey alone (no modifier).
+; Set ActivateKey=0 to disable the hotkey (open Tailor from Magelight's mod list or the Tailor power).
 ;
 ; Common modifier keys:
 ;   42  = Left Shift
@@ -186,5 +234,5 @@ NextTab=RightShoulder
 ToggleCursor=RightThumb
 )";
 
-    logger::info("Settings: Created default INI at {}", path);
+    logger::info("Settings: Created default INI at {}", PathToUtf8(path));
 }

@@ -13,10 +13,12 @@
 #include <array>
 #include <cctype>
 #include <cmath>
+#include <exception>
 #include <filesystem>
 #include <format>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace Tailor::Magelight
 {
@@ -47,16 +49,48 @@ namespace Tailor::Magelight
             "tailorReturnPackItem"
         };
 
+        std::filesystem::path TailorMagelightDir()
+        {
+            std::vector<wchar_t> buf(MAX_PATH);
+            for (;;) {
+                const DWORD len = ::GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+                if (len == 0) return {};
+                if (len < buf.size() - 1) {
+                    return std::filesystem::path(std::wstring_view(buf.data(), len)).parent_path() /
+                        L"Data" / L"Magelight" / L"Tailor";
+                }
+                if (buf.size() >= 32768) return {};
+                buf.resize(std::min<std::size_t>(buf.size() * 2, 32768));
+            }
+        }
+
         // The page lives in Magelight's mod tree, Data/Magelight/Tailor/, resolved from the game's executable: the
         // working directory is not to be trusted.
         std::string PagePath()
         {
-            wchar_t exe[MAX_PATH]{};
-            if (!::GetModuleFileNameW(nullptr, exe, MAX_PATH)) return {};
-            const auto page = std::filesystem::path(exe).parent_path() / L"Data" / L"Magelight" / L"Tailor" / L"index.html";
+            const auto dir = TailorMagelightDir();
+            if (dir.empty()) return {};
+            const auto page = dir / L"index.html";
             std::error_code error;
-            if (!std::filesystem::exists(page, error)) return {};
+            if (!std::filesystem::is_regular_file(page, error) || error) return {};
             const auto utf8 = page.u8string();
+            return std::string(utf8.begin(), utf8.end());
+        }
+
+        std::string LauncherIconPath()
+        {
+            const auto dir = TailorMagelightDir();
+            if (dir.empty()) return {};
+            std::error_code error;
+            const auto placard = dir / L"icon.png";
+            if (std::filesystem::is_regular_file(placard, error) && !error) {
+                const auto utf8 = placard.u8string();
+                return std::string(utf8.begin(), utf8.end());
+            }
+            error.clear();
+            const auto fallback = dir / L"icons" / L"outfits-48.png";
+            if (!std::filesystem::is_regular_file(fallback, error) || error) return {};
+            const auto utf8 = fallback.u8string();
             return std::string(utf8.begin(), utf8.end());
         }
 
@@ -148,6 +182,23 @@ namespace Tailor::Magelight
         api->SetEscapeCapture(view, true);
         // Painted while hidden, so the first open composites a finished page instead of painting it in that frame.
         if (api->QueryCapability("prepaint") == 1) api->SetViewPrepaint(view, true);
+        // Register Tailor in Magelight 1.11+'s built-in mod list (PageUp by default) so players can open Tailor
+        // without assigning a dedicated hotkey. The open callback runs on the game thread after the list closes.
+        if (api->hostVersionNumber >= MAGELIGHT_API::PackVersion(1, 11, 0) && api->SetViewLauncherEntry) {
+            const auto icon = LauncherIconPath();
+            MAGELIGHT_API::LauncherEntryDesc launcher{};
+            launcher.size = sizeof(launcher);
+            launcher.flags = 0;
+            launcher.title = "Outfit & Wig Manager";
+            launcher.iconPath = icon.empty() ? nullptr : icon.c_str();
+            launcher.open = &MagelightHost::OnLauncherOpen;
+            launcher.user = this;
+            if (const auto listed = api->SetViewLauncherEntry(view, &launcher);
+                listed != MAGELIGHT_API::Result::Ok) {
+                logger::warn("MagelightHost: Magelight refused Tailor's mod list entry ({}): {}",
+                    static_cast<std::int32_t>(listed), api->GetLastErrorMessage(modId));
+            }
+        }
         // The pad is the page's while Tailor is open, so no engine menu opens over the unpaused page (as
         // kDisablePauseMenu kept the Journal out before). [Controller] Enabled=1 is Magelight's navigation style: the
         // page gets the actions and moves its own focus (view/js/pad.js), with the INI's bindings as the config.
@@ -338,19 +389,16 @@ namespace Tailor::Magelight
     {
         if (!_uiMode.load()) return false;
         // A pausing menu over the page (a message box, say) is lost focus too, as it was for the ImGui host.
+        // Do not check GetForegroundWindow here: Magelight keeps UI mode intact while the game is minimized or
+        // unfocused, so Tailor should stay open when the player minimizes and restores the game.
         if (auto* ui = RE::UI::GetSingleton(); ui && ui->GameIsPaused()) return false;
-        if (!_window) {
-            if (auto* renderer = RE::BSGraphics::Renderer::GetSingleton())
-                _window = reinterpret_cast<void*>(renderer->GetRuntimeData().renderWindows[0].hWnd);
-        }
-        return !_window || reinterpret_cast<void*>(GetForegroundWindow()) == _window;
+        return true;
     }
 
     std::string MagelightHost::FocusProblem() const
     {
         if (!_uiMode.load()) return "Magelight has not entered UI mode on Tailor's view";
         if (auto* ui = RE::UI::GetSingleton(); ui && ui->GameIsPaused()) return std::format("the game is paused by {}", PausingMenus());
-        if (!HasFocus()) return "the game window is not in the foreground";
         return {};
     }
 
@@ -369,25 +417,59 @@ namespace Tailor::Magelight
     {
         // Render thread, inside the frame: copy the argument and let the host post it to the game thread. Posting to
         // SKSE's task queue from here can hang.
-        auto& host = GetSingleton();
-        const auto* name = static_cast<const char*>(user);
-        auto command = std::make_unique<Command>(Command{name, argument ? argument : "", host._generation.load()});
-        const auto* api = host._magelight;
-        if (api && api->PostGameTask(&MagelightHost::RunCommand, command.get()) == MAGELIGHT_API::Result::Ok)
-            command.release();
-        else
-            logger::warn("MagelightHost: could not post page action {}", name);
+        try {
+            auto& host = GetSingleton();
+            const auto* name = static_cast<const char*>(user);
+            auto command = std::make_unique<Command>(Command{name, argument ? argument : "", host._generation.load()});
+            const auto* api = host._magelight;
+            if (api && api->PostGameTask(&MagelightHost::RunCommand, command.get()) == MAGELIGHT_API::Result::Ok)
+                command.release();
+            else
+                logger::warn("MagelightHost: could not post page action {}", name ? name : "?");
+        } catch (const std::exception& e) {
+            logger::error("MagelightHost: uncaught exception in page listener: {}", e.what());
+        } catch (...) {
+            logger::error("MagelightHost: unknown exception in page listener");
+        }
     }
 
     void MagelightHost::RunCommand(void* user)
     {
         const std::unique_ptr<Command> command(static_cast<Command*>(user));
-        TailorUI::GetSingleton().Dispatch(command->name, std::move(command->payload), command->generation);
+        try {
+            if (command && command->name) {
+                TailorUI::GetSingleton().Dispatch(command->name, std::move(command->payload), command->generation);
+            }
+        } catch (const std::exception& e) {
+            logger::error("MagelightHost: uncaught exception running page action: {}", e.what());
+        } catch (...) {
+            logger::error("MagelightHost: unknown exception running page action");
+        }
     }
 
     void MagelightHost::OnHostEvent(const MAGELIGHT_API::EventData* event, void*)
     {
-        if (event) GetSingleton().OnEvent(event);
+        try {
+            if (event) GetSingleton().OnEvent(event);
+        } catch (const std::exception& e) {
+            logger::error("MagelightHost: uncaught exception in host event: {}", e.what());
+        } catch (...) {
+            logger::error("MagelightHost: unknown exception in host event");
+        }
+    }
+
+    void MagelightHost::OnLauncherOpen(std::uint64_t view, void* user)
+    {
+        try {
+            auto* self = static_cast<MagelightHost*>(user);
+            if (!self || view != self->_view) return;
+            logger::info("Tailor activation: Magelight mod list");
+            TailorUI::GetSingleton().Open();
+        } catch (const std::exception& e) {
+            logger::error("MagelightHost: uncaught exception in launcher open: {}", e.what());
+        } catch (...) {
+            logger::error("MagelightHost: unknown exception in launcher open");
+        }
     }
 
     // Game thread (ModDesc.callbackThread).
@@ -401,6 +483,7 @@ namespace Tailor::Magelight
             _renderDead = true;
             logger::error("MagelightHost: Magelight turned its overlay off for this session; Tailor's menu cannot open");
             if (ui.IsOpen()) ui.CloseForLifecycle(Tailor::Preview::EndReason::FocusLost);
+            else RequestClose();
             return;
         default:
             break;
@@ -418,9 +501,10 @@ namespace Tailor::Magelight
             TailorUI::GetSingleton().SyncThemeToHost();
             break;
         case Event::UIModeEntered:
-            if (!_desired) {
-                // An entry that lands after Tailor closed is given back, and the view it showed is hidden again:
-                // Magelight's release leaves a view drawn.
+            if (!_desired || !HasHost()) {
+                // An entry that lands after Tailor closed or the host died is given back, and the view it showed is
+                // hidden again: Magelight's release leaves a view drawn.
+                _desired = false;
                 _magelight->ReleaseUIMode(_mod);
                 _magelight->ShowView(_view, false);
                 break;

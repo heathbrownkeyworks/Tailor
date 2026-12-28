@@ -28,7 +28,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
-#include <thread>
+#include <utility>
 
 namespace
 {
@@ -168,9 +168,11 @@ void OutfitManager::UpdateTargetFromCrosshair()
         return;
     }
 
-    // In unified SE+AE+VR builds, CrosshairPickData::target is an array
-    // (one per VR device). Check all entries for the first valid actor.
-    for (auto& handle : crosshairRef->target) {
+    // In unified SE+AE+VR builds, CrosshairPickData::target is a 3-element
+    // array on VR, while SE/AE only use target[0] (target[1..2] are targetActor/grabPickRef).
+    const std::size_t count = REL::Module::IsVR() ? std::size(crosshairRef->target) : 1;
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto& handle = crosshairRef->target[i];
         auto refPtr = handle.get();
         if (refPtr) {
             auto* actor = refPtr->As<RE::Actor>();
@@ -382,7 +384,7 @@ bool OutfitManager::SetActorDefaultOutfit(
 
 void OutfitManager::QueueEquipmentAudit(RE::Actor* actor, RE::BGSOutfit* outfit) const
 {
-    std::lock_guard lock(_mutex);
+    std::unique_lock lock(_mutex);
     const auto actorId = actor->GetFormID();
     const auto token = ++_nextEquipmentAudit;
     _equipmentAudits.erase(actorId);
@@ -392,54 +394,52 @@ void OutfitManager::QueueEquipmentAudit(RE::Actor* actor, RE::BGSOutfit* outfit)
     std::vector<RE::FormID> expected;
     for (auto* item : outfit->outfitItems) if (item && item->IsArmor()) expected.push_back(item->GetFormID());
     const bool automatic = _automaticDress;
+    const auto handle = actor->GetHandle();
+    lock.unlock();
     Tailor::Delayed::AddTask(std::chrono::milliseconds(1000),
-        [this, handle = actor->GetHandle(), actorId, outfitId, token, automatic, expected = std::move(expected)]() {
-            RE::NiPointer<RE::Actor> settledTarget;
+        [this, handle, actorId, outfitId, token, automatic, expected = std::move(expected)]() {
             {
                 std::lock_guard auditLock(_mutex);
                 const auto it = _equipmentAudits.find(actorId);
                 if (it == _equipmentAudits.end() || it->second != token) return;
                 _equipmentAudits.erase(it);
-                const auto ref = handle.get();
-                auto* target = ref.get();
-                if (!target || !target->Is3DLoaded() || target->IsDead()) return;
-                auto* npc = target->GetActorBase();
-                if (!npc || !npc->defaultOutfit || npc->defaultOutfit->GetFormID() != outfitId) return;
-                if (WigManager::GetSingleton().IsWigScreen(target)) return; // intentionally displaced equipment
-                if (!ModOverrides::GetSingleton().Contains(actorId) &&
-                    SceneCompat::GetSingleton().ShouldSuppressAutoDress(target)) {
-                    return;
-                }
-                // Helmets Hide Helmets has off are off on purpose.
-                const auto helmetsOff = SituationHelmets::GetSingleton().TakenPieces(target);
-                std::size_t incomplete = 0;
-                for (const auto id : expected) {
-                    auto* armor = RE::TESForm::LookupByID<RE::TESObjectARMO>(id);
-                    if (armor && std::ranges::find(helmetsOff, armor) != helmetsOff.end()) continue;
-                    const auto status = Tailor::Outfits::InspectArmorEquipment(target, armor);
-                    if (status.worn && status.compatibleModel && status.attached && status.graphVisible) continue;
-                    if (status.worn && status.compatibleModel && status.attached &&
-                        armor && armor->IsShield() && SituationWeapons::GetSingleton().IsHidingShield(actorId)) continue;
-                    ++incomplete;
-                    logger::warn("Outfit equipment: actor={:08X} outfit={:08X} armor={:08X} name='{}' worn={} compatibleModel={} attached={} graphVisible={}",
-                        actorId, outfitId, id, armor ? armor->GetName() : "unresolved", status.worn,
-                        status.compatibleModel, status.attached, status.graphVisible);
-                }
-                logger::info("Outfit equipment audit: {:08X}, {} requested armor records, {} incomplete after settling", actorId, expected.size(), incomplete);
-                // The situation flow judges an automatic dress by this: unworn pieces mean it is forgotten and made
-                // again, a few times at most, and the warning waits for the dress that stays.
-                const bool retrying = SituationHandler::GetSingleton()->OnDressAudited(handle, actorId, incomplete == 0, automatic);
-                if (!retrying) {
-                    settledTarget = ref;
-                }
-                if (incomplete && !retrying) {
-                    Tailor::Outfits::LogPreviewEquipment(target, "incomplete-outfit-after-settle", token);
-                    TailorUI::GetSingleton().ShowEquipmentWarning(target,
-                        "Some outfit pieces could not be equipped or displayed. Check for conflicting items.");
-                }
             }
-            if (settledTarget) {
-                SKEECompat::GetSingleton().ApplyBodyMorphs(settledTarget.get());
+            const auto ref = handle.get();
+            auto* target = ref.get();
+            if (!target || !target->Is3DLoaded() || target->IsDead()) return;
+            auto* npc = target->GetActorBase();
+            if (!npc || !npc->defaultOutfit || npc->defaultOutfit->GetFormID() != outfitId) return;
+            if (WigManager::GetSingleton().IsWigScreen(target)) return; // intentionally displaced equipment
+            if (!ModOverrides::GetSingleton().Contains(actorId) &&
+                SceneCompat::GetSingleton().ShouldSuppressAutoDress(target)) {
+                return;
+            }
+            // Helmets Hide Helmets has off are off on purpose.
+            const auto helmetsOff = SituationHelmets::GetSingleton().TakenPieces(target);
+            std::size_t incomplete = 0;
+            for (const auto id : expected) {
+                auto* armor = RE::TESForm::LookupByID<RE::TESObjectARMO>(id);
+                if (armor && std::ranges::find(helmetsOff, armor) != helmetsOff.end()) continue;
+                const auto status = Tailor::Outfits::InspectArmorEquipment(target, armor);
+                if (status.worn && status.compatibleModel && status.attached && status.graphVisible) continue;
+                if (status.worn && status.compatibleModel && status.attached &&
+                    armor && armor->IsShield() && SituationWeapons::GetSingleton().IsHidingShield(actorId)) continue;
+                ++incomplete;
+                logger::warn("Outfit equipment: actor={:08X} outfit={:08X} armor={:08X} name='{}' worn={} compatibleModel={} attached={} graphVisible={}",
+                    actorId, outfitId, id, armor ? armor->GetName() : "unresolved", status.worn,
+                    status.compatibleModel, status.attached, status.graphVisible);
+            }
+            logger::info("Outfit equipment audit: {:08X}, {} requested armor records, {} incomplete after settling", actorId, expected.size(), incomplete);
+            // The situation flow judges an automatic dress by this: unworn pieces mean it is forgotten and made
+            // again, a few times at most, and the warning waits for the dress that stays.
+            const bool retrying = SituationHandler::GetSingleton()->OnDressAudited(handle, actorId, incomplete == 0, automatic);
+            if (incomplete && !retrying) {
+                Tailor::Outfits::LogPreviewEquipment(target, "incomplete-outfit-after-settle", token);
+                TailorUI::GetSingleton().ShowEquipmentWarning(target,
+                    "Some outfit pieces could not be equipped or displayed. Check for conflicting items.");
+            }
+            if (!retrying) {
+                SKEECompat::GetSingleton().ApplyBodyMorphsSafe(ref->GetHandle());
             }
         });
 }
@@ -537,15 +537,20 @@ bool OutfitManager::GetOriginRecordOutfitState(RE::Actor* actor, DefaultOutfitSt
     const auto* origin = npc->GetFile(0);
     if (!origin) return false;
     const auto id = npc->GetFormID();
-    const auto* owner = (id >> 24) == 0xFE
-        ? dataHandler->LookupLoadedLightModByIndex(static_cast<std::uint16_t>((id >> 12) & 0xFFF))
+    const bool isLightForm =
+        ((id & 0xFF000000u) == 0xFE000000u) &&
+        (!REL::Module::IsVR() ||
+         RE::TESDataHandler::HasValidVRCompiledFileCollection(
+             RE::TESDataHandler::GetVRCompiledFileCollection(false)));
+    const auto* owner = isLightForm
+        ? dataHandler->LookupLoadedLightModByIndex(static_cast<std::uint16_t>((id >> 12) & 0xFFFu))
         : dataHandler->LookupLoadedModByIndex(static_cast<std::uint8_t>(id >> 24));
     if (!owner) owner = origin;
 
     const auto record = Tailor::Records::ReadNpcOutfits(
         std::filesystem::path("Data") / origin->GetFilename(),
         owner->GetFilename(),
-        owner->IsLight() ? id & 0xFFF : id & 0xFFFFFF);
+        isLightForm ? (id & 0xFFFu) : (id & 0xFFFFFFu));
     // With an inventory template the outfit worn is the template's, so this
     // record's own DOFT is not the NPC's default.
     if (!record || record->usesTemplateInventory) return false;
@@ -690,16 +695,22 @@ void OutfitManager::InitFlushOutfit()
 
 void OutfitManager::BeginCreateOutfit(RE::Actor* actor)
 {
-    std::lock_guard lock(_mutex);
     if (!actor) return;
     if (!WigManager::GetSingleton().SetWigScreen(false)) return;
 
-    if (_createSessionActive) {
+    bool previousActive = false;
+    {
+        std::lock_guard lock(_mutex);
+        previousActive = _createSessionActive;
+    }
+    if (previousActive) {
         EndCreateOutfit();
-        if (_createSessionActive) {
-            logger::warn("BeginCreateOutfit: previous preview restoration is still pending");
-            return;
-        }
+    }
+
+    std::lock_guard lock(_mutex);
+    if (_createSessionActive) {
+        logger::warn("BeginCreateOutfit: previous preview restoration is still pending");
+        return;
     }
 
     if (actor->IsPlayerRef()) {
@@ -733,15 +744,20 @@ void OutfitManager::BeginCreateOutfit(RE::Actor* actor)
 
 void OutfitManager::EndCreateOutfit()
 {
+    std::uint64_t generation = 0;
+    bool shouldEnd = false;
     {
         std::lock_guard lock(_mutex);
         if (_createSessionActive) {
             _createSessionEnding = true;
             // A fresh close/cancel can retry a failed restoration. Older queued work
             // must not race it or a subsequent preview session.
-            ++_createSessionGeneration;
-            TryEndCreateOutfit(_createSessionGeneration, 0);
+            generation = ++_createSessionGeneration;
+            shouldEnd = true;
         }
+    }
+    if (shouldEnd) {
+        TryEndCreateOutfit(generation, 0);
     }
     // Pieces taken from the player's pack go back on every exit but a save, which commits them first. After the
     // player's preview is put back, so none is worn as it returns.
@@ -750,17 +766,34 @@ void OutfitManager::EndCreateOutfit()
 
 void OutfitManager::TryEndCreateOutfit(std::uint64_t generation, int attempt)
 {
-    std::lock_guard lock(_mutex);
+    std::unique_lock lock(_mutex);
     if (generation != _createSessionGeneration || !_createSessionActive || !_createSessionEnding) return;
 
-    auto actorPtr = _createSessionActor.get();
+    auto actorPtr = std::as_const(_createSessionActor).get();
+    if (!actorPtr) {
+        logger::warn("EndCreateOutfit: actorHandle={:08X} is no longer valid; releasing editor session",
+            _createSessionActor.native_handle());
+        _editOutfit.desiredItems.clear();
+        _editOutfit.crafted.clear();
+        if (_editOutfit.primary) _editOutfit.primary->outfitItems.clear();
+        if (_editOutfit.alternate) _editOutfit.alternate->outfitItems.clear();
+        _preCreateOutfit = nullptr;
+        _preCreateSleepOutfit = nullptr;
+        _preCreateDefaultHadChange = false;
+        _preCreateSleepHadChange = false;
+        _createSessionActor = RE::ActorHandle{};
+        _createSessionActive = false;
+        _createSessionEnding = false;
+        return;
+    }
     // The wardrobe puts the player back at once; no retries are needed.
-    if (actorPtr && actorPtr->IsPlayerRef()) {
+    if (actorPtr->IsPlayerRef()) {
+        lock.unlock();
         EndPlayerCreateOutfit(actorPtr.get());
         return;
     }
     bool restored = false;
-    if (actorPtr) {
+    {
         auto* sessionActor = actorPtr.get();
         if (attempt == 0) {
             Tailor::Outfits::LogPreviewEquipment(sessionActor, "before-cleanup", generation);
@@ -781,14 +814,12 @@ void OutfitManager::TryEndCreateOutfit(std::uint64_t generation, int attempt)
 
     if (!restored) {
         if (attempt < 20) {
+            lock.unlock();
             // AddTask alone drains in one frame. Delay in real time, then touch
             // the actor only on the game thread after validating the generation.
-            std::thread([this, generation, attempt]() {
-                std::this_thread::sleep_for(std::chrono::milliseconds(50));
-                SKSE::GetTaskInterface()->AddTask([this, generation, attempt]() {
-                    TryEndCreateOutfit(generation, attempt + 1);
-                });
-            }).detach();
+            Tailor::Delayed::AddTask(std::chrono::milliseconds(50), [this, generation, attempt]() {
+                TryEndCreateOutfit(generation, attempt + 1);
+            });
         } else {
             logger::error("EndCreateOutfit: restoration failed after {} attempts; retained preview state for actor handle {:08X}",
                 attempt + 1, _createSessionActor.native_handle());
@@ -812,6 +843,7 @@ void OutfitManager::TryEndCreateOutfit(std::uint64_t generation, int attempt)
     _createSessionEnding = false;
     logger::info("EndCreateOutfit: preview outfit markers cleared and captured outfit state restored on {} (attempt {}; mesh detachment not verified)",
         actorPtr->GetDisplayFullName(), attempt + 1);
+    lock.unlock();
     RestoreAssignedOutfit(actorPtr.get());
     Tailor::Outfits::LogPreviewEquipment(actorPtr.get(), "after-assignment-restore", generation);
     QueuePreviewDiagnostics(actorPtr->GetHandle(), generation);
@@ -821,17 +853,14 @@ void OutfitManager::QueuePreviewDiagnostics(RE::ActorHandle actor, std::uint64_t
 {
     if (!Tailor::Outfits::PreviewDiagnosticsEnabled()) return;
     for (const int delayMs : {200, 1000}) {
-        std::thread([this, actor, generation, delayMs]() {
-            std::this_thread::sleep_for(std::chrono::milliseconds(delayMs));
-            SKSE::GetTaskInterface()->AddTask([this, actor, generation, delayMs]() {
-                std::lock_guard lock(_mutex);
-                if (generation != _createSessionGeneration) return;
-                if (auto actorPtr = actor.get()) {
-                    Tailor::Outfits::LogPreviewEquipment(actorPtr.get(),
-                        std::format("after-restore-{}ms", delayMs), generation);
-                }
-            });
-        }).detach();
+        Tailor::Delayed::AddTask(std::chrono::milliseconds(delayMs), [this, actor, generation, delayMs]() {
+            std::lock_guard lock(_mutex);
+            if (generation != _createSessionGeneration) return;
+            if (auto actorPtr = actor.get()) {
+                Tailor::Outfits::LogPreviewEquipment(actorPtr.get(),
+                    std::format("after-restore-{}ms", delayMs), generation);
+            }
+        });
     }
 }
 
@@ -844,11 +873,22 @@ void OutfitManager::RestoreAssignedOutfit(RE::Actor* actor)
     if (assignments.IsRestoreDefaultPending(actorId)) {
         CellHandler::QueueOutfitReEquip(actor->GetHandle());
     }
-    // Likewise it gives an NPC a deleted override outfit let go their own outfit back.
-    if (IsReturningToOwnOutfit(actorId)) CellHandler::QueueOutfitReEquip(actor->GetHandle());
-    // Situations, a mod's override, or a mod's per-NPC situation rules dress her through the situation flow.
+    // Likewise it gives an NPC a deleted override outfit let go their own outfit back,
+    // unless a situation rule or another override now owns her.
+    const bool ruleDressed = SituationHandler::GetSingleton()->RuleDressed(actorId);
+    if (IsReturningToOwnOutfit(actorId)) {
+        if (ruleDressed || ModOverrides::GetSingleton().Contains(actorId)) {
+            ForgetReturnToOwnOutfit(actorId);
+            if (ruleDressed && !assignments.HasAssignment(actorId)) {
+                SituationRules::GetSingleton().MarkDressed(actorId);
+            }
+        } else {
+            CellHandler::QueueOutfitReEquip(actor->GetHandle());
+        }
+    }
+    // Situations, a mod's override, or a mod's situation rules dress her through the situation flow.
     if (assignments.HasAnySituation(actorId) || ModOverrides::GetSingleton().Contains(actorId) ||
-        SituationRules::GetSingleton().HasActorRules(actorId)) {
+        ruleDressed || SituationRules::GetSingleton().IsDressed(actorId)) {
         SituationHandler::GetSingleton()->ForceApplyForSituation(actor);
         return;
     }
@@ -898,7 +938,7 @@ void OutfitManager::AddItemToCreateOutfit(RE::Actor* actor, const ArmorItem& ite
 void OutfitManager::RefreshPlayerCreatePreview()
 {
     if (!_createSessionActive || _createSessionEnding) return;
-    auto actor = _createSessionActor.get();
+    auto actor = std::as_const(_createSessionActor).get();
     if (!actor || !actor->IsPlayerRef()) return;
     if (!FlushAndApplyOutfit(actor.get(), _editOutfit)) return;
     logger::info("RefreshPlayerCreatePreview: dressed again from {} items after a take", _editOutfit.desiredItems.size());
@@ -1012,8 +1052,14 @@ bool OutfitManager::ApplyCustomOutfit(
     const CustomOutfit& outfit,
     bool automatic)
 {
-    // The player is dressed through the inventory; `automatic` only gates OBody's NPC work.
-    if (actor && actor->IsPlayerRef()) return ApplyPlayerOutfit(actor, outfit);
+    // The player is dressed through the inventory; automatic swaps still wait for OBody.
+    if (actor && actor->IsPlayerRef()) {
+        if (automatic &&
+            !OBodyCompat::GetSingleton().PrepareActorForAutomaticOutfitChange(actor)) {
+            return false;
+        }
+        return ApplyPlayerOutfit(actor, outfit);
+    }
     if (!actor || actor->IsPlayerRef()) return false;
     const AutomaticDress scope{_automaticDress, automatic};
 
@@ -1126,6 +1172,8 @@ bool OutfitManager::RestoreOutfitSnapshot(RE::Actor* actor, const OutfitSnapshot
     if (!actor || actor->IsPlayerRef() || !actor->GetActorBase() ||
         !OBodyCompat::GetSingleton().PrepareActorForAutomaticOutfitChange(actor)) return false;
 
+    const AutomaticDress scope{_automaticDress, true};
+
     auto* restoredDefault = snapshot.defaultOutfit;
     if (snapshot.defaultWasActorPair) {
         auto* pair = GetOrCreateActorOutfit(actor->GetFormID());
@@ -1140,6 +1188,9 @@ bool OutfitManager::RestoreOutfitSnapshot(RE::Actor* actor, const OutfitSnapshot
     }
     if (!SetActorSleepOutfit(actor, snapshot.sleepWasActorPair ? restoredDefault : snapshot.sleepOutfit)) return false;
     RestoreOutfitChangeFlags(actor->GetActorBase(), snapshot.defaultHadChange, snapshot.sleepHadChange);
+    if (!snapshot.defaultWasActorPair && !IsRuntimeOutfit(snapshot.defaultOutfit)) {
+        SituationRules::GetSingleton().ForgetDressed(actor->GetFormID());
+    }
     NotifyOutfitChanged(actor);
     return true;
 }
@@ -1306,7 +1357,7 @@ bool OutfitManager::CycleToIndex(int index)
 
 bool OutfitManager::ConfirmCycle(OutfitSituation situation)
 {
-    std::lock_guard lock(_mutex);
+    std::unique_lock lock(_mutex);
 
     if (!_cycleState) return false;
 
@@ -1322,6 +1373,7 @@ bool OutfitManager::ConfirmCycle(OutfitSituation situation)
     if (!wearable(outfitId) || (situation == OutfitSituation::Adventuring &&
         !OutfitLibrary::GetSingleton().IsAdventuringEligible(outfitId,
             OutfitAssignments::GetSingleton().GetAdventuringArmorType(target->GetFormID()), wearable))) {
+        lock.unlock();
         CancelCycle();
         return false;
     }
@@ -1329,12 +1381,18 @@ bool OutfitManager::ConfirmCycle(OutfitSituation situation)
     if (outfit) {
         logger::info("ConfirmCycle: confirmed outfit '{}' on {}", outfit->name, target->GetDisplayFullName());
     }
-    if (target->IsPlayerRef()) return ConfirmPlayerCycle(target, situation, outfitId);
+    if (target->IsPlayerRef()) {
+        lock.unlock();
+        return ConfirmPlayerCycle(target, situation, outfitId);
+    }
 
+    const auto actorId = target->GetFormID();
     // A newly enabled water/combat override must capture the outfit
     // from before dressing, never the temporary preview being confirmed.
     const bool usesSituations = static_cast<int>(situation) > 0 ||
-        OutfitAssignments::GetSingleton().HasAnySituation(target->GetFormID());
+        OutfitAssignments::GetSingleton().HasAnySituation(actorId) ||
+        (SituationHandler::GetSingleton()->RuleDressed(actorId) &&
+            !SituationRules::GetSingleton().HasActorRules(actorId));
     if ((situation == OutfitSituation::Swimming ||
             (usesSituations && target->IsInCombat())) &&
         !RestoreCycleSnapshot(target)) return false;
@@ -1342,17 +1400,19 @@ bool OutfitManager::ConfirmCycle(OutfitSituation situation)
     // Persist the assignment
     auto& assignments = OutfitAssignments::GetSingleton();
     if (static_cast<int>(situation) > 0) {
-        assignments.AssignSituation(target->GetFormID(), situation, outfitId);
+        assignments.AssignSituation(actorId, situation, outfitId);
     } else {
-        assignments.Assign(target->GetFormID(), outfitId);
+        assignments.Assign(actorId, outfitId);
     }
     // An outfit confirmed for them in Tailor ends a mod's override.
-    ModOverrides::GetSingleton().Clear(target->GetFormID());
+    const bool clearedOverride = ModOverrides::GetSingleton().Clear(actorId);
     // A per-NPC rule for that situation (every one, for Set outfit) ends the same way.
-    SituationRules::GetSingleton().ClearActor(target->GetFormID(), static_cast<int>(situation));
+    const bool clearedRules = SituationRules::GetSingleton().ClearActor(actorId, static_cast<int>(situation));
+    SituationRules::GetSingleton().ForgetDressed(actorId);
+    _returnToOwnOutfit.erase(actorId);
 
     assignments.CaptureOriginalOutfitState(
-        target->GetFormID(),
+        actorId,
         _preCycleOutfit,
         _preCycleSleepOutfit,
         _preCycleDefaultHadChange,
@@ -1372,12 +1432,16 @@ bool OutfitManager::ConfirmCycle(OutfitSituation situation)
     _preCycleOutfitItems.clear();
     _preCycleCrafted.clear();
     _cycleState.reset();
+    lock.unlock();
 
-    // After saving, evaluate the current situation and apply the correct outfit.
-    // This ensures the NPC immediately wears the right outfit for their current
-    // situation rather than staying in whatever was just previewed.
-    if (assignments.HasAnySituation(target->GetFormID())) {
-        SituationHandler::GetSingleton()->ForceApplyForSituation(target);
+    // After saving, clear stale override/rule caches and evaluate the current
+    // situation so the NPC wears the right outfit immediately.
+    auto* situations = SituationHandler::GetSingleton();
+    if (clearedOverride || clearedRules) {
+        situations->ClearOutfitOverrides(actorId);
+    }
+    if (assignments.HasAnySituation(actorId) || situations->RuleDressed(actorId)) {
+        situations->ForceApplyForSituation(target);
     }
 
     return true;
@@ -1535,7 +1599,7 @@ bool OutfitManager::ResetOutfit(RE::Actor* actor)
     // transient snapshot is the default state. An already assigned actor must
     // reset to the real original outfit, not the previous Tailor outfit.
     DefaultOutfitState origin;
-    if (_preCycleStateCaptured && !hadAssignment) {
+    if (_preCycleStateCaptured && !hadAssignment && !_preCycleDefaultWasActorPair && !_preCycleSleepWasActorPair) {
         // Default Outfit means her own plugin record, even when another mod had
         // dressed her before this preview. The snapshot is only the fallback.
         restored = GetOriginRecordOutfitState(actor, origin) ? RestoreOriginalOutfit(actor) : RestoreCycleSnapshot(actor);
@@ -1566,6 +1630,8 @@ bool OutfitManager::ResetOutfit(RE::Actor* actor)
     // Resetting them in Tailor ends a mod's override too.
     ModOverrides::GetSingleton().Clear(actorId);
     SituationRules::GetSingleton().ClearActor(actorId, 0);
+    SituationRules::GetSingleton().ForgetDressed(actorId);
+    ForgetReturnToOwnOutfit(actorId);
     NotifyOutfitChanged(actor);
 
     // Remove persisted assignment only after exact restoration succeeds.
@@ -1603,38 +1669,44 @@ void OutfitManager::ForgetReturnToOwnOutfit(RE::FormID actorId)
 
 void OutfitManager::RefitOutfits(const std::vector<int>& outfitIds)
 {
-    std::lock_guard lock(_mutex);
-    auto* situations = SituationHandler::GetSingleton();
-    auto& assignments = OutfitAssignments::GetSingleton();
-    std::vector<RE::FormID> actorIds;
-    const auto add = [&](RE::FormID actorId) {
-        if (std::ranges::find(actorIds, actorId) == actorIds.end()) actorIds.push_back(actorId);
-    };
-    for (const int id : outfitIds) {
-        // Wearing one now as a random pick or a mod's rule's pick, or due to return to one when a water or combat
-        // override ends: ForgetOutfit drops that runtime state, so each is resolved afresh.
-        for (const auto actorId : situations->ForgetOutfit(id)) add(actorId);
-        // Assigned one in any slot.
-        for (const auto actorId : assignments.GetActorsUsingOutfit(id)) add(actorId);
-        // A mod's override in one, worn or waiting until it fits them again.
-        for (const auto actorId : ModOverrides::GetSingleton().Actors()) {
-            if (ModOverrides::GetSingleton().Get(actorId) == id) add(actorId);
+    std::vector<RE::ActorHandle> toQueue;
+    bool player = false;
+    {
+        std::lock_guard lock(_mutex);
+        auto* situations = SituationHandler::GetSingleton();
+        auto& assignments = OutfitAssignments::GetSingleton();
+        std::vector<RE::FormID> actorIds;
+        const auto add = [&](RE::FormID actorId) {
+            if (std::ranges::find(actorIds, actorId) == actorIds.end()) actorIds.push_back(actorId);
+        };
+        for (const int id : outfitIds) {
+            // Wearing one now as a random pick or a mod's rule's pick, or due to return to one when a water or combat
+            // override ends: ForgetOutfit drops that runtime state, so each is resolved afresh.
+            for (const auto actorId : situations->ForgetOutfit(id)) add(actorId);
+            // Assigned one in any slot.
+            for (const auto actorId : assignments.GetActorsUsingOutfit(id)) add(actorId);
+            // A mod's override in one, worn or waiting until it fits them again.
+            for (const auto actorId : ModOverrides::GetSingleton().Actors()) {
+                if (ModOverrides::GetSingleton().Get(actorId) == id) add(actorId);
+            }
+            // The player wearing one right now.
+            if (Tailor::Player::PlayerWardrobe::GetSingleton().WornOutfitId() == id) add(Tailor::Player::kPlayerRef);
         }
-        // The player wearing one right now.
-        if (Tailor::Player::PlayerWardrobe::GetSingleton().WornOutfitId() == id) add(Tailor::Player::kPlayerRef);
+        for (const auto actorId : actorIds) {
+            auto* actor = RE::TESForm::LookupByID<RE::Actor>(actorId);
+            // An NPC in an open editor is redressed by the editor when it closes.
+            if (!actor || !actor->Is3DLoaded() || IsCreateSessionActor(actor)) continue;
+            // The player, a single actor, is reconciled at once below; the queue is for NPCs.
+            if (actor->IsPlayerRef()) { player = true; continue; }
+            toQueue.push_back(actor->GetHandle());
+        }
     }
     // Staggered like a cell load: re-equipping many NPCs in one frame can exceed
     // SKEE's body morph memory and crash. The queue also waits for OBody and retries.
     constexpr int32_t kStaggerMs = 50;
     int32_t queued = 0;
-    bool player = false;
-    for (const auto actorId : actorIds) {
-        auto* actor = RE::TESForm::LookupByID<RE::Actor>(actorId);
-        // An NPC in an open editor is redressed by the editor when it closes.
-        if (!actor || !actor->Is3DLoaded() || IsCreateSessionActor(actor)) continue;
-        // The player, a single actor, is reconciled at once below; the queue is for NPCs.
-        if (actor->IsPlayerRef()) { player = true; continue; }
-        CellHandler::QueueOutfitReEquip(actor->GetHandle(), queued++ * kStaggerMs);
+    for (const auto& handle : toQueue) {
+        CellHandler::QueueOutfitReEquip(handle, queued++ * kStaggerMs);
     }
     if (player) ReconcilePlayer();
     logger::info("RefitOutfits: {} outfit(s) changed sex; queued {} loaded NPC(s) {}ms apart",
@@ -1643,47 +1715,68 @@ void OutfitManager::RefitOutfits(const std::vector<int>& outfitIds)
 
 void OutfitManager::ReleaseDeletedOutfit(int outfitId)
 {
-    std::lock_guard lock(_mutex);
-    auto& assignments = OutfitAssignments::GetSingleton();
-    auto* situations = SituationHandler::GetSingleton();
+    std::vector<RE::ActorHandle> toQueue;
+    std::size_t actorCount = 0;
+    std::size_t restoreCount = 0;
+    bool player = false;
+    {
+        std::lock_guard lock(_mutex);
+        auto& assignments = OutfitAssignments::GetSingleton();
+        auto* situations = SituationHandler::GetSingleton();
 
-    // Assigned it in any slot, wearing it now as a situation's random pick, or due
-    // to return to it when a water or combat override ends.
-    auto actorIds = assignments.GetActorsUsingOutfit(outfitId);
-    for (const auto actorId : situations->ForgetOutfit(outfitId)) {
-        if (std::ranges::find(actorIds, actorId) == actorIds.end()) actorIds.push_back(actorId);
-    }
-    // A mod's override in it goes too, and whoever it dressed is redressed like the rest. An NPC with no outfit of
-    // their own in Tailor, and no Default Outfit return already waiting, has no row to mark: the queue below, or
-    // their next load, gives them their own outfit back from _returnToOwnOutfit.
-    const auto released = ModOverrides::GetSingleton().ForgetOutfit(outfitId);
-    for (const auto actorId : released) {
-        if (std::ranges::find(actorIds, actorId) == actorIds.end()) actorIds.push_back(actorId);
-        if (actorId != Tailor::Player::kPlayerRef && !assignments.HasAssignment(actorId) &&
-            !assignments.IsRestoreDefaultPending(actorId)) {
-            _returnToOwnOutfit.insert(actorId);
+        // Assigned it in any slot, wearing it now as a situation's random pick, or due
+        // to return to it when a water or combat override ends.
+        auto actorIds = assignments.GetActorsUsingOutfit(outfitId);
+        for (const auto actorId : situations->ForgetOutfit(outfitId)) {
+            if (std::ranges::find(actorIds, actorId) == actorIds.end()) actorIds.push_back(actorId);
+        }
+        // A mod's override in it goes too, and whoever it dressed is redressed like the rest. An NPC with no outfit of
+        // their own in Tailor, and no Default Outfit return already waiting, has no row to mark: the queue below, or
+        // their next load, gives them their own outfit back from _returnToOwnOutfit.
+        const auto released = ModOverrides::GetSingleton().ForgetOutfit(outfitId);
+        for (const auto actorId : released) {
+            if (std::ranges::find(actorIds, actorId) == actorIds.end()) actorIds.push_back(actorId);
+            if (actorId != Tailor::Player::kPlayerRef && !assignments.HasAssignment(actorId) &&
+                !assignments.IsRestoreDefaultPending(actorId)) {
+                if (situations->RuleDressed(actorId)) {
+                    SituationRules::GetSingleton().MarkDressed(actorId);
+                } else {
+                    _returnToOwnOutfit.insert(actorId);
+                }
+            }
+        }
+        // The player wearing it right now.
+        if (Tailor::Player::PlayerWardrobe::GetSingleton().WornOutfitId() == outfitId &&
+            std::ranges::find(actorIds, Tailor::Player::kPlayerRef) == actorIds.end()) {
+            actorIds.push_back(Tailor::Player::kPlayerRef);
+        }
+
+        std::vector<RE::FormID> restoreLater;
+        for (const auto actorId : actorIds) {
+            situations->ClearOutfitOverrides(actorId);
+            // The player is redressed at once below and keeps no Default Outfit metadata.
+            if (actorId == Tailor::Player::kPlayerRef) continue;
+            const auto* saved = assignments.GetAssignment(actorId);
+            auto remaining = saved ? *saved : SituationalAssignment{};
+            remaining.RemoveOutfit(outfitId);
+            // Nothing of Tailor's is left for her, so she returns to her Default Outfit.
+            // That needs the original-outfit state her assignment holds, so the assignment
+            // stays, marked, until the queue below or her next load has restored her.
+            if (!remaining.HasOutfits()) restoreLater.push_back(actorId);
+        }
+        assignments.RemoveOutfitFromAllAssignments(outfitId, restoreLater);
+        actorCount = actorIds.size();
+        restoreCount = restoreLater.size();
+
+        for (const auto actorId : actorIds) {
+            auto* actor = RE::TESForm::LookupByID<RE::Actor>(actorId);
+            // An NPC in an open editor is redressed by the editor when it closes.
+            if (!actor || !actor->Is3DLoaded() || IsCreateSessionActor(actor)) continue;
+            // The player, a single actor, is reconciled at once below; the queue is for NPCs.
+            if (actor->IsPlayerRef()) { player = true; continue; }
+            toQueue.push_back(actor->GetHandle());
         }
     }
-    // The player wearing it right now.
-    if (Tailor::Player::PlayerWardrobe::GetSingleton().WornOutfitId() == outfitId &&
-        std::ranges::find(actorIds, Tailor::Player::kPlayerRef) == actorIds.end()) {
-        actorIds.push_back(Tailor::Player::kPlayerRef);
-    }
-
-    std::vector<RE::FormID> restoreLater;
-    for (const auto actorId : actorIds) {
-        situations->ClearOutfitOverrides(actorId);
-        // The player is redressed at once below and keeps no Default Outfit metadata.
-        if (actorId == Tailor::Player::kPlayerRef) continue;
-        const auto* saved = assignments.GetAssignment(actorId);
-        auto remaining = saved ? *saved : SituationalAssignment{};
-        remaining.RemoveOutfit(outfitId);
-        // Nothing of Tailor's is left for her, so she returns to her Default Outfit.
-        // That needs the original-outfit state her assignment holds, so the assignment
-        // stays, marked, until the queue below or her next load has restored her.
-        if (!remaining.HasOutfits()) restoreLater.push_back(actorId);
-    }
-    assignments.RemoveOutfitFromAllAssignments(outfitId, restoreLater);
 
     // Staggered like a cell load: re-equipping many NPCs in one frame can exceed
     // SKEE's body morph memory and crash. The queue dresses each from what remains,
@@ -1691,27 +1784,28 @@ void OutfitManager::ReleaseDeletedOutfit(int outfitId)
     // One who is not loaded is dressed when she loads.
     constexpr int32_t kStaggerMs = 50;
     int32_t queued = 0;
-    bool player = false;
-    for (const auto actorId : actorIds) {
-        auto* actor = RE::TESForm::LookupByID<RE::Actor>(actorId);
-        // An NPC in an open editor is redressed by the editor when it closes.
-        if (!actor || !actor->Is3DLoaded() || IsCreateSessionActor(actor)) continue;
-        // The player, a single actor, is reconciled at once below; the queue is for NPCs.
-        if (actor->IsPlayerRef()) { player = true; continue; }
-        CellHandler::QueueOutfitReEquip(actor->GetHandle(), queued++ * kStaggerMs);
+    for (const auto& handle : toQueue) {
+        CellHandler::QueueOutfitReEquip(handle, queued++ * kStaggerMs);
     }
+    auto* situations = SituationHandler::GetSingleton();
     // If the deleted outfit was their last situation, their state ends now, not at the first poll after Tailor closes.
     if (player && !situations->PlayerHasSituations()) situations->ForgetPlayerSituationState();
     if (player) ReconcilePlayer();
     logger::info(
         "ReleaseDeletedOutfit: outfit {} removed from {} NPC(s), {} of them to return to the Default Outfit; queued {} loaded NPC(s) {}ms apart",
-        outfitId, actorIds.size(), restoreLater.size(), queued, kStaggerMs);
+        outfitId, actorCount, restoreCount, queued, kStaggerMs);
 }
 
 bool OutfitManager::RestoreOriginalOutfit(RE::Actor* actor, bool automatic)
 {
-    // The player's Default Outfit is Own Gear.
-    if (actor && actor->IsPlayerRef()) return RestorePlayerOwnGear(actor);
+    // The player's Default Outfit is Own Gear; automatic swaps still wait for OBody.
+    if (actor && actor->IsPlayerRef()) {
+        if (automatic &&
+            !OBodyCompat::GetSingleton().PrepareActorForAutomaticOutfitChange(actor)) {
+            return false;
+        }
+        return RestorePlayerOwnGear(actor);
+    }
     if (!actor || actor->IsPlayerRef() || !actor->GetActorBase()) return false;
     const AutomaticDress scope{_automaticDress, automatic};
     if (automatic && !OBodyCompat::GetSingleton().PrepareActorForAutomaticOutfitChange(actor)) return false;
@@ -1892,7 +1986,7 @@ void OutfitManager::PrepareForGameLoad()
     }
 
     if (_createSessionActive) {
-        auto actorPtr = _createSessionActor.get();
+        auto actorPtr = std::as_const(_createSessionActor).get();
         if (actorPtr) {
             // A player session wrote no outfit record: the player's base record stays untouched.
             if (auto* npc = actorPtr->IsPlayerRef() ? nullptr : actorPtr->GetActorBase()) {

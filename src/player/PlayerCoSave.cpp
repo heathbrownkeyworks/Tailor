@@ -1,6 +1,7 @@
 #include "player/PlayerCoSave.h"
 #include "api/ModOverrides.h"
 #include "api/SituationRules.h"
+#include "compat/OBodyCompat.h"
 #include "events/SituationHandler.h"
 #include "events/SituationHelmets.h"
 #include "outfit/OutfitAssignments.h"
@@ -67,7 +68,8 @@ namespace Tailor::Player
 
         void Load(SKSE::SerializationInterface* serialization)
         {
-            std::uint32_t type = 0, version = 0, length = 0;
+            try {
+                std::uint32_t type = 0, version = 0, length = 0;
             while (serialization->GetNextRecordInfo(type, version, length)) {
                 if (type == kHelmetsRecord) {
                     if (version > kHelmetsRecordVersion) {
@@ -144,19 +146,31 @@ namespace Tailor::Player
                     logger::error("Player co-save: unreadable player record: {}", e.what());
                 }
             }
+            OBodyCompat::GetSingleton().CaptureTrackedPresets();
+            } catch (const std::exception& e) {
+                logger::error("Player co-save: uncaught exception during load: {}", e.what());
+            } catch (...) {
+                logger::error("Player co-save: unknown exception during load");
+            }
         }
 
         // Before any load and on a new game: the previous save's player is gone.
         void Revert(SKSE::SerializationInterface*)
         {
-            OutfitAssignments::GetSingleton().ImportPlayer(std::nullopt);
-            PlayerWardrobe::GetSingleton().Clear();
-            WigAssignments::GetSingleton().ImportPlayer({});
-            SituationHandler::GetSingleton()->ImportPlayerWakeUp({});
-            SituationHelmets::GetSingleton().Clear();
-            ModOverrides::GetSingleton().ClearAll();
-            SituationRules::GetSingleton().ClearAll();
-            PlayerPack::GetSingleton().Clear();
+            try {
+                OutfitAssignments::GetSingleton().ImportPlayer(std::nullopt);
+                PlayerWardrobe::GetSingleton().Clear();
+                WigAssignments::GetSingleton().ImportPlayer({});
+                SituationHandler::GetSingleton()->ImportPlayerWakeUp({});
+                SituationHelmets::GetSingleton().Clear();
+                ModOverrides::GetSingleton().ClearAll();
+                SituationRules::GetSingleton().ClearAll();
+                PlayerPack::GetSingleton().Clear();
+            } catch (const std::exception& e) {
+                logger::error("Player co-save: uncaught exception during revert: {}", e.what());
+            } catch (...) {
+                logger::error("Player co-save: unknown exception during revert");
+            }
         }
     }
 

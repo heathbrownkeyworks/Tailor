@@ -63,13 +63,28 @@ public:
 
     // Re-applies stored SKEE morphs to the actor's current armor on the game thread.
     bool ApplyBodyMorphs(RE::Actor* actor) const;
+    // Dispatches ApplyBodyMorphs directly on SE/AE, or via AddUITask on VR.
+    void ApplyBodyMorphsSafe(RE::ActorHandle handle);
     void QueueApplyBodyMorphs(RE::ActorHandle handle, std::chrono::milliseconds delay);
 
 private:
     SKEECompat() = default;
 
+    void ApplyBodyMorphsOrScheduleRetry(
+        const RE::ActorHandle& handle,
+        int retriesRemaining,
+        int loadingRetriesRemaining,
+        bool onlyIfNoPendingToken);
+    void QueueApplyBodyMorphsInternal(
+        RE::ActorHandle handle,
+        std::chrono::milliseconds delay,
+        int retriesRemaining,
+        int loadingRetriesRemaining,
+        bool onlyIfNoPendingToken);
+
     std::atomic<SKEE::IBodyMorphInterface*> _bodyMorph{nullptr};
     std::atomic_bool _requested{false};
+    std::atomic<std::uint64_t> _loadGeneration{1};
 
     std::mutex _pendingMutex;
     std::uint64_t _nextToken{0};

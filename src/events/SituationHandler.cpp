@@ -4,6 +4,7 @@
 #include "api/ModApiPolicy.h"
 #include "api/ModOverrides.h"
 #include "api/SituationRules.h"
+#include "compat/OBodyCompat.h"
 #include "compat/SceneCompat.h"
 #include "events/DressAuditPolicy.h"
 #include "events/HideSettingsPolicy.h"
@@ -29,8 +30,12 @@
 #include "ui/TailorUI.h"
 #include <algorithm>
 #include <cmath>
+#include <exception>
+#include <functional>
+#include <memory>
 #include <thread>
 #include <chrono>
+#include <utility>
 
 namespace
 {
@@ -42,7 +47,7 @@ namespace
 
         // Preserve furniture-based support for beds with unusual state/idle
         // behavior. Native sleep intent does not require an occupied bed yet.
-        if (auto handle = actor->GetOccupiedFurniture(); handle) {
+        if (const auto handle = actor->GetOccupiedFurniture(); handle) {
             if (auto ref = handle.get()) {
                 if (auto* base = ref->GetBaseObject()) {
                     if (auto* furniture = base->As<RE::TESFurniture>()) {
@@ -59,12 +64,51 @@ namespace
     {
         return OutfitManager::WearableBy(RE::TESForm::LookupByID<RE::Actor>(actorId));
     }
+
+    void ClearRestoreDefaultPendingIfSet(RE::FormID actorId)
+    {
+        auto& assignments = OutfitAssignments::GetSingleton();
+        if (assignments.IsRestoreDefaultPending(actorId)) {
+            assignments.ClearRestoreDefaultPending(actorId);
+            assignments.Save();
+        }
+    }
+
+    void QueueGameTask(std::function<void()> task)
+    {
+        auto* taskInterface = SKSE::GetTaskInterface();
+        if (!taskInterface || !task) return;
+        try {
+            taskInterface->AddTask([fn = std::move(task)]() {
+                try {
+                    fn();
+                } catch (const std::exception& e) {
+                    logger::error("SituationHandler: uncaught exception in queued task: {}", e.what());
+                } catch (...) {
+                    logger::error("SituationHandler: unknown exception in queued task");
+                }
+            });
+        } catch (const std::exception& e) {
+            logger::error("SituationHandler: failed to queue task: {}", e.what());
+        } catch (...) {
+            logger::error("SituationHandler: unknown error queueing task");
+        }
+    }
 }
 
 SituationHandler* SituationHandler::GetSingleton()
 {
     static SituationHandler singleton;
     return &singleton;
+}
+
+bool SituationHandler::IsUnsafeRestoreMenuOpen()
+{
+    auto* ui = RE::UI::GetSingleton();
+    return ui && (
+        ui->IsMenuOpen(RE::LoadingMenu::MENU_NAME) ||
+        ui->IsMenuOpen(RE::MainMenu::MENU_NAME) ||
+        ui->IsMenuOpen(RE::RaceSexMenu::MENU_NAME));
 }
 
 void SituationHandler::Register()
@@ -251,7 +295,7 @@ bool SituationHandler::RecordDressedByAnother(RE::Actor* actor) const
     }
     auto* processLists = RE::ProcessLists::GetSingleton();
     if (!processLists) return false;
-    for (auto& handle : processLists->highActorHandles) {
+    for (const auto& handle : processLists->highActorHandles) {
         const auto ptr = handle.get();
         const auto* other = ptr.get();
         if (!sameRecord(other)) continue;
@@ -459,8 +503,9 @@ void SituationHandler::ApplyForSituation(RE::Actor* actor)
     }
 
     if (actor->IsPlayerRef() || actor->IsDead() || !actor->Is3DLoaded()) return;
-    // Defer scene actors to the poll so suppressed changes replay once the scene ends.
-    if (!overridden && SceneCompat::GetSingleton().ShouldSuppressAutoDress(actor)) {
+    // Defer scene actors and unsafe menus to the poll so suppressed changes replay cleanly.
+    if ((!overridden && SceneCompat::GetSingleton().ShouldSuppressAutoDress(actor)) ||
+        IsUnsafeRestoreMenuOpen()) {
         _pendingDressRetries[actorId] = actor->GetHandle();
         return;
     }
@@ -472,17 +517,29 @@ void SituationHandler::ApplyForSituation(RE::Actor* actor)
     auto situation = EvaluateSituation(actor);
     const auto forced = ModOverrides::GetSingleton().Get(actorId);
     const bool overrideWearable = forced && WearableBy(actorId)(*forced);
-    if (overrideWearable) {
+    const bool onlyOwedOwnOutfit = !overridden && !assignments.HasAssignment(actorId) &&
+        !RuleDressed(actorId) && rules.IsDressed(actorId);
+    const bool needsWaterLandFallback = situation == OutfitSituation::Swimming && !overrideWearable &&
+        (onlyOwedOwnOutfit ||
+         (hasOutfitAssignment && !_currentSituations.contains(actorId) &&
+          !_swimmingOverrides.contains(actorId) &&
+          !HasSituationChoice(actorId, OutfitSituation::Swimming) &&
+          !HasRuleChoice(actorId, OutfitSituation::Swimming)));
+    if (overrideWearable || onlyOwedOwnOutfit) {
         // A mod's override is worn in water too, as on the player: the swim switch is for Tailor's own Swimming
         // outfit. A swim found underway (their own Swimming outfit was on when the override was set) ends here
         // without putting back what they wore before the water, since the override replaces it.
         _swimmingOverrides.erase(actorId);
-    } else if (ApplySwimmingOverride(actor, situation == OutfitSituation::Swimming) !=
-        Tailor::Situations::OutfitOverrideResult::Inactive) return;
+    }
+    if (!overrideWearable && !needsWaterLandFallback &&
+        ApplySwimmingOverride(actor, situation == OutfitSituation::Swimming) !=
+            Tailor::Situations::OutfitOverrideResult::Inactive) return;
 
     // Revalidate the effective selection before the same-situation cache. A
     // changed preference/pool must not retain an ineligible daily random choice.
-    const int outfitId = overrideWearable ? *forced : hasOutfitAssignment ? ResolveOutfitForSituation(actorId, situation) : 0;
+    const auto resolveSituation = needsWaterLandFallback ? EvaluateSituation(actor, false) : situation;
+    const int outfitId = overrideWearable ? *forced
+        : hasOutfitAssignment ? ResolveOutfitForSituation(actorId, resolveSituation) : 0;
     const auto current = _currentSituations.find(actorId);
     const auto applied = _appliedOutfitIds.find(actorId);
     const auto cached = current != _currentSituations.end() ? std::optional{current->second} : std::nullopt;
@@ -495,7 +552,7 @@ void SituationHandler::ApplyForSituation(RE::Actor* actor)
     const bool noLink = outfitId == 0 && !overridden && !assignments.HasAssignment(actorId);
     const bool untouched = noLink && RuleDressed(actorId) &&
         !_appliedOutfitIds.contains(actorId) && !OutfitManager::GetSingleton().IsReturningToOwnOutfit(actorId) &&
-        !rules.IsDressed(actorId);
+        !assignments.IsRestoreDefaultPending(actorId) && !rules.IsDressed(actorId);
     const bool recordHeld = noLink && !RuleDressed(actorId) && rules.IsDressed(actorId) && RecordDressedByAnother(actor);
     const bool keepsOutfit = untouched || recordHeld;
     // For them, what they wear is what the situation wants, so a re-evaluation in the same situation changes nothing
@@ -508,7 +565,7 @@ void SituationHandler::ApplyForSituation(RE::Actor* actor)
     // Swimming never changes the wig: under an override, water reaches this step. Walking out again, they find the
     // wig of the land they walked in from, so that runs no wig step either; after a forced re-dress in the water it
     // runs the land's, as any forced re-dress does.
-    if (overrideWearable && situation == OutfitSituation::Swimming) redress.runWigStep = false;
+    if ((overrideWearable || needsWaterLandFallback) && situation == OutfitSituation::Swimming) redress.runWigStep = false;
     // An override already on stays put through Sleep and location flips. A forced re-dress, which forgets the
     // situation, puts it on again, since what was last applied may no longer be what they wear. One they no longer
     // fit dresses them by their usual rules.
@@ -531,8 +588,12 @@ void SituationHandler::ApplyForSituation(RE::Actor* actor)
             : OutfitManager::GetSingleton().RestoreOriginalOutfit(actor, true);
         if (!restored) {
             constexpr int kMaxAutomaticRetries = 80;
-            if (_automaticRetryPending.contains(actorId)) {
-                return;
+            std::uint64_t retryToken = 0;
+            {
+                std::lock_guard lock(_automaticRetryMutex);
+                if (_automaticRetryPending.contains(actorId)) {
+                    return;
+                }
             }
 
             auto& retryCount = _automaticRetryCounts[actorId];
@@ -547,15 +608,20 @@ void SituationHandler::ApplyForSituation(RE::Actor* actor)
             }
 
             ++retryCount;
-            _automaticRetryPending.insert(actorId);
+            {
+                std::lock_guard lock(_automaticRetryMutex);
+                retryToken = ++_nextAutomaticRetryToken;
+                _automaticRetryPending[actorId] = retryToken;
+            }
             ScheduleAutomaticRetry(
-                actor->GetHandle(), actorId, std::chrono::milliseconds(250));
+                actor->GetHandle(), actorId, retryToken, std::chrono::milliseconds(250));
             return;
         }
         if (outfit) {
             logger::info("SituationHandler: applied outfit '{}' (id={}) on {} for situation {}",
                 outfit->name, outfitId, actor->GetDisplayFullName(), static_cast<int>(situation));
         } else if (!keepsOutfit) {
+            ClearRestoreDefaultPendingIfSet(actorId);
             OutfitManager::NotifyOutfitChanged(actor);
             logger::info("SituationHandler: restored original outfit on {} because no situation or generic outfit is eligible",
                 actor->GetDisplayFullName());
@@ -566,8 +632,11 @@ void SituationHandler::ApplyForSituation(RE::Actor* actor)
     if (redress.runWigStep) ApplySituationWig(actor, wigSituation);
 
     _automaticRetryCounts.erase(actorId);
-    _automaticRetryPending.erase(actorId);
-    _currentSituations[actorId] = situation;
+    {
+        std::lock_guard lock(_automaticRetryMutex);
+        _automaticRetryPending.erase(actorId);
+    }
+    _currentSituations[actorId] = needsWaterLandFallback ? resolveSituation : situation;
     if (!keepsOutfit) _appliedOutfitIds[actorId] = outfitId;
 }
 
@@ -687,16 +756,20 @@ bool SituationHandler::ApplyAdventuringOverride(RE::Actor* actor, int outfitId)
             return resumed == OutfitOverrideResult::Applied || resumed == OutfitOverrideResult::Unchanged;
         }
 
+        const auto effectiveSituation = (!overrideWearable && situation == OutfitSituation::Swimming)
+            ? EvaluateSituation(actor, false) : situation;
         int restoredId = situationId;
         bool restored = false;
         if (situationId <= 0 && _wokenByFight.contains(actorId)) {
             // What they wore in bed is over: their situation's chain dresses them, as ApplyForSituation would. In water
             // without a Swimming outfit, that is the land they'd be on.
-            const auto dressFor = situation == OutfitSituation::Swimming ? EvaluateSituation(actor, false) : situation;
-            restoredId = ResolveOutfitForSituation(actorId, dressFor);
+            restoredId = ResolveOutfitForSituation(actorId, effectiveSituation);
             const auto* outfit = OutfitStore::GetSingleton().GetOutfitById(restoredId);
             restored = outfit ? mgr.ApplyCustomOutfit(actor, *outfit, true) : mgr.RestoreOriginalOutfit(actor, true);
-            if (restored && !outfit) OutfitManager::NotifyOutfitChanged(actor);
+            if (restored && !outfit) {
+                ClearRestoreDefaultPendingIfSet(actorId);
+                OutfitManager::NotifyOutfitChanged(actor);
+            }
         } else if (situationId <= 0) {
             const auto water = _swimmingOverrides.find(actorId);
             // If combat ended on shore, restore the pre-water outfit, never the
@@ -705,14 +778,17 @@ bool SituationHandler::ApplyAdventuringOverride(RE::Actor* actor, int outfitId)
                 ? *water->second.previous : previous;
             restored = mgr.RestoreOutfitSnapshot(actor, snapshot);
             restoredId = snapshot.outfitId;
+            if (restored && restoredId == 0 && !snapshot.defaultWasActorPair) {
+                ClearRestoreDefaultPendingIfSet(actorId);
+            }
         } else {
             const auto* outfit = OutfitStore::GetSingleton().GetOutfitById(situationId);
             restored = outfit && mgr.ApplyCustomOutfit(actor, *outfit, true);
         }
         if (!restored) return false;
         _swimmingOverrides.erase(actorId);
-        _currentSituations[actorId] = situation;
-        if (situation != OutfitSituation::Swimming) landAfterFight = situation;
+        _currentSituations[actorId] = effectiveSituation;
+        if (situation != OutfitSituation::Swimming) landAfterFight = effectiveSituation;
         _appliedOutfitIds[actorId] = restoredId;
         return true;
     });
@@ -772,11 +848,20 @@ Tailor::Situations::OutfitOverrideResult SituationHandler::ApplySwimmingOverride
         return outfit && mgr.ApplyCustomOutfit(actor, *outfit, true);
     }, [&](const OutfitSnapshot& snapshot) {
         // A fight that woke the NPC handed the swim its snapshot of the bed: dress them for where they are instead.
-        if (!_wokenByFight.contains(actorId)) return mgr.RestoreOutfitSnapshot(actor, snapshot);
+        if (!_wokenByFight.contains(actorId)) {
+            const bool restored = mgr.RestoreOutfitSnapshot(actor, snapshot);
+            if (restored && snapshot.outfitId == 0 && !snapshot.defaultWasActorPair) {
+                ClearRestoreDefaultPendingIfSet(actorId);
+            }
+            return restored;
+        }
         wokenLandId = ResolveOutfitForSituation(actorId, EvaluateSituation(actor, false));
         const auto* outfit = OutfitStore::GetSingleton().GetOutfitById(*wokenLandId);
         const bool restored = outfit ? mgr.ApplyCustomOutfit(actor, *outfit, true) : mgr.RestoreOriginalOutfit(actor, true);
-        if (restored && !outfit) OutfitManager::NotifyOutfitChanged(actor);
+        if (restored && !outfit) {
+            ClearRestoreDefaultPendingIfSet(actorId);
+            OutfitManager::NotifyOutfitChanged(actor);
+        }
         return restored;
     });
 
@@ -800,8 +885,10 @@ Tailor::Situations::OutfitOverrideResult SituationHandler::ApplySwimmingOverride
         } else {
             logger::info("Swimming: restored pre-water outfit {} on {}", previousId, actor->GetDisplayFullName());
         }
-        // As after a fight: a change of situation beneath Warm gets its wig now.
-        if (const auto wigSituation = WigSituationFor(actor, land); WigStepDue(actorId, wigSituation)) ApplySituationWig(actor, wigSituation);
+        // As after a fight: a change of situation beneath Warm gets its wig now (never while still in water).
+        if (!inWater) {
+            if (const auto wigSituation = WigSituationFor(actor, land); WigStepDue(actorId, wigSituation)) ApplySituationWig(actor, wigSituation);
+        }
     }
     // Retry on the existing 250 ms game-thread poll, preserving the snapshot.
     // Do not immediately overwrite a restored outfit with a new land selection.
@@ -878,6 +965,10 @@ void SituationHandler::ClearCachedSituation(RE::FormID actorId)
     _wigSituations.erase(actorId);
     _appliedOutfitIds.erase(actorId);
     _automaticRetryCounts.erase(actorId);
+    {
+        std::lock_guard lock(_automaticRetryMutex);
+        _automaticRetryPending.erase(actorId);
+    }
     _pendingDressRetries.erase(actorId);
 }
 
@@ -891,6 +982,7 @@ void SituationHandler::ClearOutfitOverrides(RE::FormID actorId)
     _swimmingOverrides.erase(actorId);
     _adventuringOverrides.erase(actorId);
     _wokenByFight.erase(actorId);
+    _observedSleepStates.erase(actorId);
     _observedWaterStates.erase(actorId);
     _observedCombatStates.erase(actorId);
     _observedColdStates.erase(actorId);
@@ -957,7 +1049,7 @@ bool SituationHandler::OnDressAudited(RE::ActorHandle handle, RE::FormID actorId
     const auto verdict = Tailor::Situations::JudgeDressAudit(complete, automatic, run != _dressRetries.end() ? run->second : 0);
     if (verdict.retries == 0) _dressRetries.erase(actorId);
     else _dressRetries[actorId] = verdict.retries;
-    const auto ref = handle.get();
+    const auto ref = std::as_const(handle).get();
     const char* name = ref ? ref->GetDisplayFullName() : "an NPC";
     if (verdict.giveUp) {
         logger::warn("SituationHandler: {}'s outfit pieces stayed unworn after {} re-dresses; left as the engine dressed them",
@@ -989,7 +1081,10 @@ void SituationHandler::ResetForGameLoad()
     _dressRetries.clear();
     _pendingDressRetries.clear();
     _automaticRetryCounts.clear();
-    _automaticRetryPending.clear();
+    {
+        std::lock_guard lock(_automaticRetryMutex);
+        _automaticRetryPending.clear();
+    }
     _randomStates.clear();
     _rulePickStates.clear();
     _factionMatched.clear();
@@ -1013,16 +1108,42 @@ void SituationHandler::StartSleepMonitoring()
 
     _sleepMonitor = std::jthread([this](std::stop_token stop) {
         while (!stop.stop_requested()) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(250));
-            if (stop.stop_requested()) return;
-            if (!_sleepMonitoringEnabled.load() || _sleepPollPending.exchange(true)) continue;
+            try {
+                std::this_thread::sleep_for(std::chrono::milliseconds(250));
+                if (stop.stop_requested()) return;
+                if (!_sleepMonitoringEnabled.load() || _sleepPollPending.exchange(true)) continue;
 
-            const auto generation = sSituationGeneration.load();
-            SKSE::GetTaskInterface()->AddTask([this, generation]() {
-                _sleepPollPending.store(false);
-                if (generation != sSituationGeneration.load() || !_sleepMonitoringEnabled.load()) return;
-                PollSleepStates();
-            });
+                auto* taskInterface = SKSE::GetTaskInterface();
+                if (!taskInterface) {
+                    _sleepPollPending.store(false);
+                    continue;
+                }
+
+                const auto generation = sSituationGeneration.load();
+                try {
+                    taskInterface->AddTask([this, generation]() {
+                        _sleepPollPending.store(false);
+                        if (generation != sSituationGeneration.load() || !_sleepMonitoringEnabled.load()) return;
+                        try {
+                            PollSleepStates();
+                        } catch (const std::exception& e) {
+                            logger::error("SituationHandler: uncaught exception in PollSleepStates: {}", e.what());
+                        } catch (...) {
+                            logger::error("SituationHandler: unknown exception in PollSleepStates");
+                        }
+                    });
+                } catch (const std::exception& e) {
+                    _sleepPollPending.store(false);
+                    logger::error("SituationHandler: failed to queue sleep poll: {}", e.what());
+                } catch (...) {
+                    _sleepPollPending.store(false);
+                    logger::error("SituationHandler: unknown error queueing sleep poll");
+                }
+            } catch (const std::exception& e) {
+                logger::error("SituationHandler: sleep monitor loop error: {}", e.what());
+            } catch (...) {
+                logger::error("SituationHandler: unknown sleep monitor loop error");
+            }
         }
     });
 }
@@ -1031,7 +1152,9 @@ void SituationHandler::PollSleepStates()
 {
     auto* ui = RE::UI::GetSingleton();
     if (!ui || ui->GameIsPaused() || ui->IsMenuOpen(RE::MainMenu::MENU_NAME) ||
-        ui->IsMenuOpen(RE::LoadingMenu::MENU_NAME) || TailorUI::GetSingleton().IsOpen()) return;
+        ui->IsMenuOpen(RE::LoadingMenu::MENU_NAME) ||
+        ui->IsMenuOpen(RE::RaceSexMenu::MENU_NAME) ||
+        TailorUI::GetSingleton().IsOpen()) return;
     // The player first: dressed at once, by rules of their own.
     PollPlayer();
 
@@ -1101,7 +1224,27 @@ void SituationHandler::PollSleepStates()
     std::vector<RE::ActorHandle> arrivals;
     for (auto id : actorIds) {
         auto* actor = RE::TESForm::LookupByID<RE::Actor>(id);
-        if (!actor || !actor->Is3DLoaded() || actor->IsPlayerRef() || actor->IsDead()) {
+        if (!actor && (id >> 24) == 0xFF) {
+            ClearOutfitOverrides(id);
+            _dressRetries.erase(id);
+            _randomStates.erase(id);
+            _rulePickStates.erase(id);
+            SituationRules::GetSingleton().ForgetDressed(id);
+            OutfitManager::GetSingleton().ForgetReturnToOwnOutfit(id);
+            continue;
+        }
+        if (actor && actor->IsDead()) {
+            ClearOutfitOverrides(id);
+            _dressRetries.erase(id);
+            _rulePickStates.erase(id);
+            if ((id >> 24) == 0xFF) {
+                _randomStates.erase(id);
+                SituationRules::GetSingleton().ForgetDressed(id);
+                OutfitManager::GetSingleton().ForgetReturnToOwnOutfit(id);
+            }
+            continue;
+        }
+        if (!actor || !actor->Is3DLoaded() || actor->IsPlayerRef()) {
             _observedSleepStates.erase(id);
             _observedWaterStates.erase(id);
             _observedCombatStates.erase(id);
@@ -1245,76 +1388,78 @@ void SituationHandler::EvaluateAllAssignedActors()
     constexpr int32_t kStaggerMs = 50;
     const auto generation = sSituationGeneration.load();
 
-    std::thread([batch = std::move(batch), total, kStaggerMs, generation]() {
-        for (size_t i = 0; i < batch.size(); i++) {
-            if (generation != sSituationGeneration.load()) return;
-            if (i > 0) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(kStaggerMs));
-            }
-            auto handle = batch[i];
-            SKSE::GetTaskInterface()->AddTask([handle, generation]() {
+    for (size_t i = 0; i < batch.size(); i++) {
+        const auto handle = batch[i];
+        Tailor::Delayed::AddTask(
+            std::chrono::milliseconds(static_cast<int64_t>(i) * kStaggerMs),
+            [handle, generation]() {
                 if (generation != sSituationGeneration.load()) return;
                 auto ptr = handle.get();
                 if (!ptr) return;
                 SituationHandler::GetSingleton()->ApplyForSituation(ptr.get());
             });
-        }
+    }
 
-        logger::info("EvaluateAllAssignedActors: staggered {}/{} actors ({}ms apart)",
-            batch.size(), total, kStaggerMs);
-    }).detach();
+    logger::info("EvaluateAllAssignedActors: staggered {}/{} actors ({}ms apart)",
+        batch.size(), total, kStaggerMs);
 }
 
 RE::BSEventNotifyControl SituationHandler::ProcessEvent(
     const RE::TESActorLocationChangeEvent* event,
     RE::BSTEventSource<RE::TESActorLocationChangeEvent>*)
 {
-    if (!event) return RE::BSEventNotifyControl::kContinue;
+    try {
+        if (!event) return RE::BSEventNotifyControl::kContinue;
 
-    auto* ref = event->actor.get();
-    if (!ref) return RE::BSEventNotifyControl::kContinue;
+        auto* ref = event->actor.get();
+        if (!ref) return RE::BSEventNotifyControl::kContinue;
 
-    auto* actor = ref->As<RE::Actor>();
-    if (!actor) return RE::BSEventNotifyControl::kContinue;
+        auto* actor = ref->As<RE::Actor>();
+        if (!actor) return RE::BSEventNotifyControl::kContinue;
 
-    if (actor->IsPlayerRef()) {
-        // Player changed location — re-evaluate ALL actors with situational assignments
-        auto* loc = actor->GetCurrentLocation();
-        logger::info("SituationHandler: player location changed to '{}'",
-            loc ? loc->GetFullName() : "null");
+        if (actor->IsPlayerRef()) {
+            // Player changed location - re-evaluate ALL actors with situational assignments
+            auto* loc = actor->GetCurrentLocation();
+            logger::info("SituationHandler: player location changed to '{}'",
+                loc ? loc->GetFullName() : "null");
+            const auto generation = sSituationGeneration.load();
+            QueueGameTask([generation]() {
+                if (generation != sSituationGeneration.load()) return;
+                // The player is dressed at once; NPCs keep their staggered queue.
+                auto* handler = SituationHandler::GetSingleton();
+                handler->ApplyForSituation(RE::PlayerCharacter::GetSingleton());
+                handler->EvaluateAllAssignedActors();
+            });
+            // Delayed re-evaluation for followers that haven't loaded 3D yet
+            ScheduleDelayedEval(std::chrono::seconds(3));
+            return RE::BSEventNotifyControl::kContinue;
+        }
+
+        // A mod's situation rules may dress them too: a per-NPC rule, or any faction rule, since whether the scan matched
+        // them is the game thread's to read; ApplyForSituation leaves anyone Tailor doesn't dress alone.
+        const auto& rules = SituationRules::GetSingleton();
+        if (!OutfitAssignments::GetSingleton().HasAnySituation(actor->GetFormID()) &&
+            !WigAssignments::GetSingleton().HasAnySituation(actor->GetFormID()) &&
+            !rules.HasActorRules(actor->GetFormID()) && !rules.HasFactionRules()) {
+            return RE::BSEventNotifyControl::kContinue;
+        }
+
+        auto handle = actor->GetHandle();
         const auto generation = sSituationGeneration.load();
-        SKSE::GetTaskInterface()->AddTask([generation]() {
+        QueueGameTask([handle, generation]() {
             if (generation != sSituationGeneration.load()) return;
-            // The player is dressed at once; NPCs keep their staggered queue.
-            auto* handler = SituationHandler::GetSingleton();
-            handler->ApplyForSituation(RE::PlayerCharacter::GetSingleton());
-            handler->EvaluateAllAssignedActors();
+            auto actorPtr = handle.get();
+            if (!actorPtr) return;
+            auto* a = actorPtr.get();
+            if (!a->Is3DLoaded()) return;
+
+            SituationHandler::GetSingleton()->ApplyForSituation(a);
         });
-        // Delayed re-evaluation for followers that haven't loaded 3D yet
-        ScheduleDelayedEval(std::chrono::seconds(3));
-        return RE::BSEventNotifyControl::kContinue;
+    } catch (const std::exception& e) {
+        logger::error("SituationHandler: uncaught exception in TESActorLocationChangeEvent: {}", e.what());
+    } catch (...) {
+        logger::error("SituationHandler: unknown exception in TESActorLocationChangeEvent");
     }
-
-    // A mod's situation rules may dress them too: a per-NPC rule, or any faction rule, since whether the scan matched
-    // them is the game thread's to read; ApplyForSituation leaves anyone Tailor doesn't dress alone.
-    const auto& rules = SituationRules::GetSingleton();
-    if (!OutfitAssignments::GetSingleton().HasAnySituation(actor->GetFormID()) &&
-        !WigAssignments::GetSingleton().HasAnySituation(actor->GetFormID()) &&
-        !rules.HasActorRules(actor->GetFormID()) && !rules.HasFactionRules()) {
-        return RE::BSEventNotifyControl::kContinue;
-    }
-
-    auto handle = actor->GetHandle();
-    const auto generation = sSituationGeneration.load();
-    SKSE::GetTaskInterface()->AddTask([handle, generation]() {
-        if (generation != sSituationGeneration.load()) return;
-        auto actorPtr = handle.get();
-        if (!actorPtr) return;
-        auto* a = actorPtr.get();
-        if (!a->Is3DLoaded()) return;
-
-        SituationHandler::GetSingleton()->ApplyForSituation(a);
-    });
 
     return RE::BSEventNotifyControl::kContinue;
 }
@@ -1365,14 +1510,39 @@ void SituationHandler::ScheduleDressRetry(RE::ActorHandle handle, std::chrono::m
 void SituationHandler::ScheduleAutomaticRetry(
     RE::ActorHandle handle,
     RE::FormID actorId,
+    std::uint64_t token,
     std::chrono::milliseconds delay)
 {
     const auto generation = sSituationGeneration.load();
-    Tailor::Delayed::AddTask(delay, [handle, actorId, generation]() {
-        if (generation != sSituationGeneration.load()) return;
+    auto armed = std::make_shared<std::atomic_bool>(true);
+    std::shared_ptr<void> retryGuard(nullptr, [actorId, token, generation, armed](void*) {
+        if (!armed->load(std::memory_order_acquire)) return;
+        try {
+            if (generation != sSituationGeneration.load()) return;
+            auto* handler = SituationHandler::GetSingleton();
+            std::lock_guard lock(handler->_automaticRetryMutex);
+            const auto it = handler->_automaticRetryPending.find(actorId);
+            if (it != handler->_automaticRetryPending.end() && it->second == token) {
+                handler->_automaticRetryPending.erase(it);
+            }
+        } catch (...) {
+        }
+    });
+    Tailor::Delayed::AddTask(delay, [handle, actorId, token, generation, armed, retryGuard]() {
+        if (generation != sSituationGeneration.load()) {
+            armed->store(false, std::memory_order_release);
+            return;
+        }
 
         auto* handler = SituationHandler::GetSingleton();
-        handler->_automaticRetryPending.erase(actorId);
+        {
+            std::lock_guard lock(handler->_automaticRetryMutex);
+            const auto it = handler->_automaticRetryPending.find(actorId);
+            if (it != handler->_automaticRetryPending.end() && it->second == token) {
+                handler->_automaticRetryPending.erase(it);
+            }
+        }
+        armed->store(false, std::memory_order_release);
         auto ptr = handle.get();
         if (!ptr) return;
 
@@ -1387,61 +1557,67 @@ RE::BSEventNotifyControl SituationHandler::ProcessEvent(
     const RE::TESFurnitureEvent* event,
     RE::BSTEventSource<RE::TESFurnitureEvent>*)
 {
-    if (!event) return RE::BSEventNotifyControl::kContinue;
+    try {
+        if (!event) return RE::BSEventNotifyControl::kContinue;
 
-    auto* ref = event->actor.get();
-    if (!ref) return RE::BSEventNotifyControl::kContinue;
+        auto* ref = event->actor.get();
+        if (!ref) return RE::BSEventNotifyControl::kContinue;
 
-    auto* actor = ref->As<RE::Actor>();
-    // The player's bed: their situation is re-read on the game thread when they get in, and
-    // 2 seconds after they get up, as for NPCs; the poll also sees the sleep state.
-    if (actor && actor->IsPlayerRef()) {
-        if (event->type == RE::TESFurnitureEvent::FurnitureEventType::kEnter) {
+        auto* actor = ref->As<RE::Actor>();
+        // The player's bed: their situation is re-read on the game thread when they get in, and
+        // 2 seconds after they get up, as for NPCs; the poll also sees the sleep state.
+        if (actor && actor->IsPlayerRef()) {
+            if (event->type == RE::TESFurnitureEvent::FurnitureEventType::kEnter) {
+                const auto generation = sSituationGeneration.load();
+                QueueGameTask([generation]() {
+                    if (generation != sSituationGeneration.load()) return;
+                    SituationHandler::GetSingleton()->ApplyForSituation(RE::PlayerCharacter::GetSingleton());
+                });
+            } else {
+                ScheduleDelayedActorEval(actor->GetHandle(), std::chrono::seconds(2));
+            }
+            return RE::BSEventNotifyControl::kContinue;
+        }
+        if (!actor || actor->IsPlayerRef()) return RE::BSEventNotifyControl::kContinue;
+
+        auto formId = actor->GetFormID();
+        if (!OutfitAssignments::GetSingleton().HasAnySituation(formId) &&
+            !WigAssignments::GetSingleton().HasAnySituation(formId)) {
+            return RE::BSEventNotifyControl::kContinue;
+        }
+
+        bool entering = (event->type == RE::TESFurnitureEvent::FurnitureEventType::kEnter);
+        auto sleepState = Tailor::Situations::ReadSleepState(actor);
+        logger::info("SituationHandler: {} {} furniture (sleepState={})",
+            actor->GetDisplayFullName(), entering ? "entered" : "exited",
+            static_cast<int>(sleepState));
+
+        auto handle = actor->GetHandle();
+        if (entering) {
+            // Re-read current state on the game thread. A queued event must not force
+            // Sleep after an interrupted entry, or duplicate a swap made by the poll.
             const auto generation = sSituationGeneration.load();
-            SKSE::GetTaskInterface()->AddTask([generation]() {
+            QueueGameTask([handle, generation]() {
                 if (generation != sSituationGeneration.load()) return;
-                SituationHandler::GetSingleton()->ApplyForSituation(RE::PlayerCharacter::GetSingleton());
+                auto ptr = handle.get();
+                if (!ptr) return;
+                auto* a = ptr.get();
+                if (!a->Is3DLoaded() || a->IsDead()) return;
+                SituationHandler::GetSingleton()->ApplyForSituation(a);
             });
         } else {
-            ScheduleDelayedActorEval(actor->GetHandle(), std::chrono::seconds(2));
+            // Retain the delayed exit check; polling also catches long/custom exits.
+            ScheduleDelayedActorEval(handle, std::chrono::seconds(2));
         }
-        return RE::BSEventNotifyControl::kContinue;
-    }
-    if (!actor || actor->IsPlayerRef()) return RE::BSEventNotifyControl::kContinue;
-
-    auto formId = actor->GetFormID();
-    if (!OutfitAssignments::GetSingleton().HasAnySituation(formId) &&
-        !WigAssignments::GetSingleton().HasAnySituation(formId)) {
-        return RE::BSEventNotifyControl::kContinue;
-    }
-
-    bool entering = (event->type == RE::TESFurnitureEvent::FurnitureEventType::kEnter);
-    auto sleepState = Tailor::Situations::ReadSleepState(actor);
-    logger::info("SituationHandler: {} {} furniture (sleepState={})",
-        actor->GetDisplayFullName(), entering ? "entered" : "exited",
-        static_cast<int>(sleepState));
-
-    auto handle = actor->GetHandle();
-    if (entering) {
-        // Re-read current state on the game thread. A queued event must not force
-        // Sleep after an interrupted entry, or duplicate a swap made by the poll.
-        const auto generation = sSituationGeneration.load();
-        SKSE::GetTaskInterface()->AddTask([handle, generation]() {
-            if (generation != sSituationGeneration.load()) return;
-            auto ptr = handle.get();
-            if (!ptr) return;
-            auto* a = ptr.get();
-            if (!a->Is3DLoaded() || a->IsDead()) return;
-            SituationHandler::GetSingleton()->ApplyForSituation(a);
-        });
-    } else {
-        // Retain the delayed exit check; polling also catches long/custom exits.
-        ScheduleDelayedActorEval(handle, std::chrono::seconds(2));
+    } catch (const std::exception& e) {
+        logger::error("SituationHandler: uncaught exception in TESFurnitureEvent: {}", e.what());
+    } catch (...) {
+        logger::error("SituationHandler: unknown exception in TESFurnitureEvent");
     }
     return RE::BSEventNotifyControl::kContinue;
 }
 
-// --- Sleep/Wait menu close — re-roll randomized situations after time skip ---
+// --- Sleep/Wait menu close - re-roll randomized situations after time skip ---
 //
 // The day-change check inside ApplyForSituation only fires when the situation
 // is re-evaluated (location change, cell load, furniture event). The wait/sleep
@@ -1453,25 +1629,41 @@ RE::BSEventNotifyControl SituationHandler::ProcessEvent(
     const RE::MenuOpenCloseEvent* event,
     RE::BSTEventSource<RE::MenuOpenCloseEvent>*)
 {
-    if (!event) return RE::BSEventNotifyControl::kContinue;
-    if (event->opening) return RE::BSEventNotifyControl::kContinue;
+    try {
+        if (!event) return RE::BSEventNotifyControl::kContinue;
 
-    // "Sleep/Wait Menu" matches RE::SleepWaitMenu::MENU_NAME
-    if (event->menuName != RE::SleepWaitMenu::MENU_NAME) {
-        return RE::BSEventNotifyControl::kContinue;
+        if (event->menuName == RE::LoadingMenu::MENU_NAME) {
+            if (event->opening) {
+                OBodyCompat::GetSingleton().OnLoadingMenuOpened();
+            } else {
+                OBodyCompat::GetSingleton().OnLoadingMenuClosed();
+            }
+            return RE::BSEventNotifyControl::kContinue;
+        }
+
+        if (event->opening) return RE::BSEventNotifyControl::kContinue;
+
+        // "Sleep/Wait Menu" matches RE::SleepWaitMenu::MENU_NAME
+        if (event->menuName != RE::SleepWaitMenu::MENU_NAME) {
+            return RE::BSEventNotifyControl::kContinue;
+        }
+
+        logger::info("SituationHandler: Sleep/Wait menu closed, re-evaluating assignments");
+
+        // Defer to the SKSE task thread; the menu close fires on the UI thread
+        // and we need game-thread access to actor data.
+        const auto generation = sSituationGeneration.load();
+        QueueGameTask([generation]() {
+            if (generation != sSituationGeneration.load()) return;
+            auto* handler = SituationHandler::GetSingleton();
+            handler->ApplyForSituation(RE::PlayerCharacter::GetSingleton());
+            handler->EvaluateAllAssignedActors();
+        });
+    } catch (const std::exception& e) {
+        logger::error("SituationHandler: uncaught exception in MenuOpenCloseEvent: {}", e.what());
+    } catch (...) {
+        logger::error("SituationHandler: unknown exception in MenuOpenCloseEvent");
     }
-
-    logger::info("SituationHandler: Sleep/Wait menu closed, re-evaluating assignments");
-
-    // Defer to the SKSE task thread; the menu close fires on the UI thread
-    // and we need game-thread access to actor data.
-    const auto generation = sSituationGeneration.load();
-    SKSE::GetTaskInterface()->AddTask([generation]() {
-        if (generation != sSituationGeneration.load()) return;
-        auto* handler = SituationHandler::GetSingleton();
-        handler->ApplyForSituation(RE::PlayerCharacter::GetSingleton());
-        handler->EvaluateAllAssignedActors();
-    });
 
     return RE::BSEventNotifyControl::kContinue;
 }
@@ -1484,12 +1676,18 @@ RE::BSEventNotifyControl SituationHandler::ProcessEvent(
     const RE::TESSleepStopEvent* event,
     RE::BSTEventSource<RE::TESSleepStopEvent>*)
 {
-    if (!event) return RE::BSEventNotifyControl::kContinue;
-    const auto generation = sSituationGeneration.load();
-    SKSE::GetTaskInterface()->AddTask([generation]() {
-        if (generation != sSituationGeneration.load()) return;
-        SituationHandler::GetSingleton()->PlayerWokeUp();
-    });
+    try {
+        if (!event) return RE::BSEventNotifyControl::kContinue;
+        const auto generation = sSituationGeneration.load();
+        QueueGameTask([generation]() {
+            if (generation != sSituationGeneration.load()) return;
+            SituationHandler::GetSingleton()->PlayerWokeUp();
+        });
+    } catch (const std::exception& e) {
+        logger::error("SituationHandler: uncaught exception in TESSleepStopEvent: {}", e.what());
+    } catch (...) {
+        logger::error("SituationHandler: unknown exception in TESSleepStopEvent");
+    }
     return RE::BSEventNotifyControl::kContinue;
 }
 
@@ -1681,6 +1879,9 @@ void SituationHandler::ScanFactionRules()
     for (const auto id : strangers) {
         logger::info("Situation rules: {:08X} is another actor now; the faction match before it is forgotten", id);
         ClearOutfitOverrides(id);
+        _dressRetries.erase(id);
+        _randomStates.erase(id);
+        _rulePickStates.erase(id);
         // The mark was the deleted actor's: no debt of theirs passes to the stranger.
         SituationRules::GetSingleton().ForgetDressed(id);
     }
@@ -1689,7 +1890,7 @@ void SituationHandler::ScanFactionRules()
     // the player, a child, the dead or a creature), with 3D.
     std::vector<Tailor::Api::LoadedActor> loaded;
     if (auto* processLists = RE::ProcessLists::GetSingleton()) {
-        for (auto& handle : processLists->highActorHandles) {
+        for (const auto& handle : processLists->highActorHandles) {
             const auto ptr = handle.get();
             auto* actor = ptr.get();
             if (!actor || !outfits.IsValidTarget(actor) || !actor->Is3DLoaded()) continue;
@@ -1739,8 +1940,14 @@ void SituationHandler::ScanFactionRules()
     for (const auto id : matched) {
         const bool fresh = !_factionMatched.contains(id) || strangers.contains(id);
         if (!fresh && !requested) continue;
-        // A faction rule dresses them again: a return to their own outfit that waits for their next load is moot.
-        if (fresh) outfits.ForgetReturnToOwnOutfit(id);
+        // A faction rule dresses them again: transfer any pending return-to-own-outfit debt into the rules' dressed
+        // mark unless they have a regular assignment or are a newly spawned stranger reusing a 0xFF FormID.
+        if (fresh && outfits.IsReturningToOwnOutfit(id)) {
+            outfits.ForgetReturnToOwnOutfit(id);
+            if (!strangers.contains(id) && !OutfitAssignments::GetSingleton().HasAssignment(id)) {
+                SituationRules::GetSingleton().MarkDressed(id);
+            }
+        }
         auto* actor = RE::TESForm::LookupByID<RE::Actor>(id);
         // One the poll hasn't seen yet has just loaded: the poll's arrival dresses them once they have settled
         // (Tailor::Situations::kArrivalSettle), since a dress made as an actor loads in can be undone by the engine.
@@ -1769,13 +1976,28 @@ void SituationHandler::ScanFactionRules()
     for (const auto id : leavers) {
         // One the game no longer holds is dropped: nothing is left to dress.
         auto* actor = RE::TESForm::LookupByID<RE::Actor>(id);
-        if (!actor || actor->IsDead() || actor->IsChild()) continue;
+        if (!actor || actor->IsDead() || actor->IsChild()) {
+            if ((!actor && (id >> 24) == 0xFF) || (actor && (actor->IsDead() || actor->IsChild()))) {
+                ClearOutfitOverrides(id);
+                _dressRetries.erase(id);
+                _rulePickStates.erase(id);
+                if (!actor || (id >> 24) == 0xFF) {
+                    _randomStates.erase(id);
+                    SituationRules::GetSingleton().ForgetDressed(id);
+                    outfits.ForgetReturnToOwnOutfit(id);
+                }
+            }
+            continue;
+        }
         // A per-NPC rule still dresses them: re-evaluated, as the faction rule no longer answers.
         if (SituationRules::GetSingleton().HasActorRules(id)) {
             if (actor->Is3DLoaded()) evaluate.push_back(actor->GetHandle());
             continue;
         }
-        if (const auto* base = actor->GetActorBase(); base && recordDressed(id, base->GetFormID())) continue;
+        if (const auto* base = actor->GetActorBase(); base && recordDressed(id, base->GetFormID())) {
+            ClearOutfitOverrides(id);
+            continue;
+        }
         logger::info("Situation rules: {} no longer matches a faction rule; Tailor lets them go", actor->GetDisplayFullName());
         Tailor::Api::QueueRuleRelease(actor);
     }

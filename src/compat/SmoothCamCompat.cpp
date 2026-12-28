@@ -29,9 +29,15 @@ SmoothCamCompat& SmoothCamCompat::GetSingleton()
 
 void SmoothCamCompat::DetectInstalled(const SKSE::LoadInterface* a_loadInterface)
 {
-    const auto* pluginInfo = a_loadInterface ? a_loadInterface->GetPluginInfo(SmoothCamAPI::PluginName) : nullptr;
-    _installed.store(pluginInfo != nullptr);
-    logger::info("SmoothCamCompat: SmoothCam {}", pluginInfo ? "detected" : "not detected");
+    constexpr std::uint32_t kMinSKSEForGetPluginInfo = 0x02000120u;  // SKSE64 2.0.18
+    const SKSE::PluginInfo* pluginInfo = nullptr;
+    if (a_loadInterface && !REL::Module::IsVR() &&
+        a_loadInterface->SKSEVersion() >= kMinSKSEForGetPluginInfo) {
+        pluginInfo = a_loadInterface->GetPluginInfo(SmoothCamAPI::PluginName);
+    }
+    const bool detected = pluginInfo != nullptr || GetModuleHandleA("SmoothCam.dll") != nullptr;
+    _installed.store(detected);
+    logger::info("SmoothCamCompat: SmoothCam {}", detected ? "detected" : "not detected");
 }
 
 void SmoothCamCompat::RegisterInterfaceListener()
@@ -48,7 +54,13 @@ void SmoothCamCompat::RegisterInterfaceListener()
     const bool registered = messaging->RegisterListener(
         SmoothCamAPI::PluginName,
         [](SKSE::MessagingInterface::Message* a_message) {
-            SmoothCamCompat::GetSingleton().HandleMessage(a_message);
+            try {
+                SmoothCamCompat::GetSingleton().HandleMessage(a_message);
+            } catch (const std::exception& e) {
+                logger::error("SmoothCamCompat: uncaught exception in HandleMessage: {}", e.what());
+            } catch (...) {
+                logger::error("SmoothCamCompat: unknown exception in HandleMessage");
+            }
         });
     _listenerRegistered.store(registered);
     if (!registered && _installed.load()) {
@@ -133,32 +145,51 @@ SmoothCamCompat::CameraControlResult SmoothCamCompat::AcquireCameraControl()
 
 void SmoothCamCompat::ReleaseCameraControl() noexcept
 {
-    std::scoped_lock lock(_cameraMutex);
-    if (_cameraState == CameraState::Granted) {
-        _cameraState = CameraState::Releasing;
-        _releaseWarningLogged = false;
-    } else if (_cameraState != CameraState::Releasing) {
-        // Cancel an unprocessed request too: closing/loading cannot acquire later.
-        _cameraState = CameraState::Idle;
-    }
-    // Lifecycle messages already on the required thread release immediately.
-    // Worker-thread closes are completed by the main-update dispatcher.
-    auto* api = _api.load();
-    if (api && GetCurrentThreadId() == api->GetSmoothCamThreadId()) {
-        ProcessCameraRequestsLocked();
+    try {
+        std::scoped_lock lock(_cameraMutex);
+        if (_cameraState == CameraState::Granted) {
+            _cameraState = CameraState::Releasing;
+            _releaseWarningLogged = false;
+        } else if (_cameraState != CameraState::Releasing) {
+            // Cancel an unprocessed request too: closing/loading cannot acquire later.
+            _cameraState = CameraState::Idle;
+        }
+        // Lifecycle messages already on the required thread release immediately.
+        // Worker-thread closes are completed by the main-update dispatcher.
+        auto* api = _api.load();
+        if (api && GetCurrentThreadId() == api->GetSmoothCamThreadId()) {
+            ProcessCameraRequestsLocked();
+        }
+    } catch (...) {
     }
 }
 
 bool SmoothCamCompat::OwnsCameraControl() const noexcept
 {
-    std::scoped_lock lock(_cameraMutex);
-    return _cameraState == CameraState::Granted || _cameraState == CameraState::Releasing;
+    try {
+        std::scoped_lock lock(_cameraMutex);
+        return _cameraState == CameraState::Granted || _cameraState == CameraState::Releasing;
+    } catch (...) {
+        return false;
+    }
 }
 
 void SmoothCamCompat::ProcessCameraRequests()
 {
-    std::scoped_lock lock(_cameraMutex);
-    ProcessCameraRequestsLocked();
+    try {
+        std::scoped_lock lock(_cameraMutex);
+        ProcessCameraRequestsLocked();
+    } catch (const std::exception& e) {
+        try {
+            logger::error("SmoothCamCompat: uncaught exception in ProcessCameraRequests: {}", e.what());
+        } catch (...) {
+        }
+    } catch (...) {
+        try {
+            logger::error("SmoothCamCompat: unknown exception in ProcessCameraRequests");
+        } catch (...) {
+        }
+    }
 }
 
 void SmoothCamCompat::ProcessCameraRequestsLocked()

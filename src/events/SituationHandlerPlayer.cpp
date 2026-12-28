@@ -1,5 +1,6 @@
 #include "events/SituationHandler.h"
 #include "api/ModOverrides.h"
+#include "compat/OBodyCompat.h"
 #include "compat/SceneCompat.h"
 #include "events/WarmWeather.h"
 #include "outfit/OutfitManager.h"
@@ -59,10 +60,11 @@ void SituationHandler::DeferPlayerSituation(PlayerTrigger trigger, const char* r
     _player.pendingTrigger = std::max(_player.pendingTrigger, trigger);
 }
 
-void SituationHandler::ReconcilePlayerWhenDressable()
+void SituationHandler::ReconcilePlayerWhenDressable(bool includeWig)
 {
     _player.reconcileAfterLoad = true;
-    logger::info("Situations: the player can't be dressed yet; the poll finishes the load's reconcile");
+    if (includeWig) _player.reconcileWigAfterLoad = true;
+    logger::info("Situations: the player can't be dressed yet; the poll finishes the reconcile");
 }
 
 void SituationHandler::ForgetPlayerSituationState()
@@ -92,11 +94,6 @@ void SituationHandler::ApplyPlayerSituation(RE::Actor* player, PlayerTrigger tri
         DeferPlayerSituation(trigger, "Tailor or a preview is open");
         return;
     }
-    if (automatic && !ModOverrides::GetSingleton().Contains(player->GetFormID()) &&
-        SceneCompat::GetSingleton().ShouldSuppressAutoDress(player)) {
-        DeferPlayerSituation(trigger, "the player is in an active scene");
-        return;
-    }
     const auto rule = Tailor::Player::DecidePlayerRule(Tailor::Player::CanDress(player),
         _player.fight.fighting || player->IsInCombat(), IsPlayerInWater(player));
     // In beast form the transformation handles gear; the player is dressed when they turn back.
@@ -109,6 +106,20 @@ void SituationHandler::ApplyPlayerSituation(RE::Actor* player, PlayerTrigger tri
     // change waits, so nothing dresses the player first and records Own Gear from the bare body.
     if (_player.beast.transformed) {
         DeferPlayerSituation(trigger, "the poll hasn't seen the player turn back yet");
+        return;
+    }
+    const bool suppressWhileClosed = automatic || !TailorUI::GetSingleton().IsOpen();
+    if (suppressWhileClosed && IsUnsafeRestoreMenuOpen()) {
+        DeferPlayerSituation(trigger, "an unsafe menu is open");
+        return;
+    }
+    if (suppressWhileClosed && !ModOverrides::GetSingleton().Contains(player->GetFormID()) &&
+        SceneCompat::GetSingleton().ShouldSuppressAutoDress(player)) {
+        DeferPlayerSituation(trigger, "the player is in an active scene");
+        return;
+    }
+    if (suppressWhileClosed && !OBodyCompat::GetSingleton().PrepareActorForAutomaticOutfitChange(player)) {
+        DeferPlayerSituation(trigger, "waiting for OBody");
         return;
     }
     _player.pending = false;
@@ -158,16 +169,22 @@ void SituationHandler::ApplyPlayerSituation(RE::Actor* player, PlayerTrigger tri
     // In the water a mod's override stays on, and comes back after a fight that ended there: no Swimming
     // outfit replaces it. While it is worn nothing changes, since only another outfit than the one worn goes on.
     if (overridden && rule == PlayerRule::Swim) outfitId = *forced;
-    // Where the rule leaves the outfit alone (a fight or water), a redress still puts the recorded
-    // outfit on again: turning back from beast form can leave it off.
-    if (trigger == PlayerTrigger::Redress) outfitId = Tailor::Player::PlayerRedressOutfit(outfitId, wardrobe.WornOutfitId());
+    const bool recoveringPreview = wardrobe.State().previewActive;
+    // Where the rule leaves the outfit alone (a fight or water), a redress or mid-preview recovery
+    // still puts the recorded outfit on again: turning back from beast form or a mid-preview save
+    // can leave the wrong gear on.
+    if (trigger == PlayerTrigger::Redress || recoveringPreview) {
+        const int wornId = wardrobe.WornOutfitId();
+        const int fallback = wornId > 0 && OutfitManager::WearableBy(player)(wornId) ? wornId : 0;
+        outfitId = Tailor::Player::PlayerRedressOutfit(outfitId, fallback);
+    }
     // Water hides weapons only when a Swimming outfit went on (one the player can wear), not when a
     // redress or a mod's override keeps the worn outfit in the water.
     const PlayerLook look{rule, situation, outfitId, rule == PlayerRule::Swim && slotId > 0 && !overridden, wigSituation};
     // As for NPCs, an unchanged look is left alone, and below only another outfit than the one
     // worn goes on: gear the player changes by hand stays until another outfit is called for.
     // A change that turns out unchanged also ends its wait for headgear.
-    if (trigger != PlayerTrigger::Redress && _player.applied == look) {
+    if (trigger != PlayerTrigger::Redress && !recoveringPreview && _player.applied == look) {
         _player.headwearWaits = 0;
         return;
     }
@@ -184,16 +201,20 @@ void SituationHandler::ApplyPlayerSituation(RE::Actor* player, PlayerTrigger tri
 
     // Only another outfit than the one worn goes on, so a load changes nothing the save shows, unless
     // the worn outfit's pieces were edited since, in another save.
-    if (outfitId != Tailor::Player::kKeepOutfit && (trigger == PlayerTrigger::Redress ||
-            wardrobe.State().previewActive || wardrobe.WornOutfitId() != outfitId ||
-            OutfitManager::GetSingleton().PlayerOutfitPiecesChanged(outfitId))) {
+    const bool willChangeOutfit = outfitId != Tailor::Player::kKeepOutfit &&
+        (trigger == PlayerTrigger::Redress ||
+         wardrobe.State().previewActive || wardrobe.WornOutfitId() != outfitId ||
+         OutfitManager::GetSingleton().PlayerOutfitPiecesChanged(outfitId));
+    if (willChangeOutfit) {
         auto& mgr = OutfitManager::GetSingleton();
         bool dressed = false;
         if (outfitId == 0) {
-            dressed = mgr.RestoreOriginalOutfit(player, true);
-            OutfitManager::NotifyOutfitChanged(player);
+            dressed = mgr.RestoreOriginalOutfit(player, false);
+            if (dressed) {
+                OutfitManager::NotifyOutfitChanged(player);
+            }
         } else if (const auto* outfit = OutfitStore::GetSingleton().GetOutfitById(outfitId)) {
-            dressed = mgr.ApplyCustomOutfit(player, *outfit, true);
+            dressed = mgr.ApplyCustomOutfit(player, *outfit, false);
         }
         logger::info("Situations: {} the player for rule {}, situation {}, outfit {}",
             dressed ? "dressed" : "could not dress", static_cast<int>(rule), static_cast<int>(situation), outfitId);
@@ -270,20 +291,33 @@ void SituationHandler::PollPlayer()
         if (PlayerHasSituations() && Tailor::Player::PlayerWardrobe::GetSingleton().AdoptOwnGearNote()) {
             logger::info("Situations: the player's own gear from before beast form is their Own Gear");
         }
+        _player.pendingBeastRedress = true;
+    }
+    if (_player.beast.transformed) _player.pendingBeastRedress = false;
+    if (_player.pendingBeastRedress && Tailor::Player::CanDress(player)) {
+        if ((!ModOverrides::GetSingleton().Contains(player->GetFormID()) &&
+             SceneCompat::GetSingleton().ShouldSuppressAutoDress(player)) ||
+            !OBodyCompat::GetSingleton().PrepareActorForAutomaticOutfitChange(player)) {
+            return;
+        }
+        _player.pendingBeastRedress = false;
         OutfitManager::GetSingleton().RedressPlayer();
         // RedressPlayer has nothing to put back for a player with only a Tailor wig and no
         // outfit; the transformation can still have taken the wig off, so cover that here too.
         WigManager::GetSingleton().ReEquipWigAfterOutfitChange(player);
         return;
     }
-    // A load that came before the player could be dressed: its reconcile runs now, outfit then wig.
+    // A reconcile that came before the player could be dressed runs now; load reconciles include the wig.
     if (_player.reconcileAfterLoad && Tailor::Player::CanDress(player) &&
+        !IsUnsafeRestoreMenuOpen() &&
         (ModOverrides::GetSingleton().Contains(player->GetFormID()) ||
-         !SceneCompat::GetSingleton().ShouldSuppressAutoDress(player))) {
+         !SceneCompat::GetSingleton().ShouldSuppressAutoDress(player)) &&
+        OBodyCompat::GetSingleton().PrepareActorForAutomaticOutfitChange(player)) {
         _player.reconcileAfterLoad = false;
-        logger::info("Situations: the player can be dressed now; finishing the load's reconcile");
+        const bool reconcileWig = std::exchange(_player.reconcileWigAfterLoad, false);
+        logger::info("Situations: the player can be dressed now; finishing the reconcile");
         OutfitManager::GetSingleton().ReconcilePlayer();
-        WigManager::GetSingleton().ReconcilePlayerWig();
+        if (reconcileWig) WigManager::GetSingleton().ReconcilePlayerWig();
     }
     // Clearing the last situations in Tailor dresses the player without the situation apply: forget its
     // state here too, so no stale note or wait outlives them.

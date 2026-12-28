@@ -1,9 +1,11 @@
 #include "compat/SceneCompat.h"
+#include "outfit/OutfitManager.h"
 
 #include <Windows.h>
 
 #include <algorithm>
 #include <cctype>
+#include <exception>
 #include <string_view>
 #include <vector>
 
@@ -84,7 +86,13 @@ namespace
     public:
         void listen(OStimABI::Thread* thread) override
         {
-            SceneCompat::GetSingleton().OnOStimThreadStart(thread);
+            try {
+                SceneCompat::GetSingleton().OnOStimThreadStart(thread);
+            } catch (const std::exception& e) {
+                logger::error("SceneCompat: uncaught exception in OStim start listener: {}", e.what());
+            } catch (...) {
+                logger::error("SceneCompat: unknown exception in OStim start listener");
+            }
         }
     };
 
@@ -93,7 +101,13 @@ namespace
     public:
         void listen(OStimABI::Thread* thread) override
         {
-            SceneCompat::GetSingleton().OnOStimThreadStop(thread);
+            try {
+                SceneCompat::GetSingleton().OnOStimThreadStop(thread);
+            } catch (const std::exception& e) {
+                logger::error("SceneCompat: uncaught exception in OStim stop listener: {}", e.what());
+            } catch (...) {
+                logger::error("SceneCompat: unknown exception in OStim stop listener");
+            }
         }
     };
 
@@ -368,9 +382,14 @@ bool SceneCompat::CrosshairTargetShouldSuppressAutoDress() const
 {
     auto* pick = RE::CrosshairPickData::GetSingleton();
     if (!pick) return false;
-    for (auto& handle : pick->target) {
+    const std::size_t count = REL::Module::IsVR() ? std::size(pick->target) : 1;
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto& handle = pick->target[i];
         const auto ref = handle.get();
         if (auto* actor = ref ? ref->As<RE::Actor>() : nullptr) {
+            if (!OutfitManager::GetSingleton().IsValidTarget(actor)) {
+                continue;
+            }
             return ShouldSuppressAutoDress(actor);
         }
     }

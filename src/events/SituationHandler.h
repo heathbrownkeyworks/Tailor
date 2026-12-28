@@ -2,6 +2,8 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
+#include <mutex>
 #include <random>
 #include <thread>
 #include <unordered_map>
@@ -71,9 +73,10 @@ public:
     // Dress the player for their situation now: Tailor's own actions, a load, a deletion, a
     // sex change or an edit. Only another outfit than the one worn goes on, unless `redress`.
     void ReconcilePlayerSituation(bool redress);
-    // A load that came before the player could be dressed: the poll runs its reconcile, outfit and
-    // wig, once they can be.
-    void ReconcilePlayerWhenDressable();
+    // A reconcile that came before the player could be dressed: the poll runs it once they can be.
+    // Load reconciles also reconcile the player's wig; mid-session reconciles leave wig state alone.
+    void ReconcilePlayerWhenDressable(bool includeWig = true);
+    static bool IsUnsafeRestoreMenuOpen();
     // The player has no situations left: the look, a waiting change and its trigger, a headgear wait and the
     // wake-up note end. Tailor's own clearing calls it at once, since the poll waits for Tailor to close.
     void ForgetPlayerSituationState();
@@ -139,6 +142,7 @@ private:
     static void ScheduleAutomaticRetry(
         RE::ActorHandle handle,
         RE::FormID actorId,
+        std::uint64_t token,
         std::chrono::milliseconds delay);
 
     RE::BSEventNotifyControl ProcessEvent(
@@ -174,7 +178,9 @@ private:
     std::unordered_map<RE::FormID, unsigned> _dressRetries;
     std::unordered_map<RE::FormID, RE::ActorHandle> _pendingDressRetries;
     std::unordered_map<RE::FormID, int> _automaticRetryCounts;
-    std::unordered_set<RE::FormID> _automaticRetryPending;
+    std::mutex _automaticRetryMutex;
+    std::unordered_map<RE::FormID, std::uint64_t> _automaticRetryPending;
+    std::uint64_t _nextAutomaticRetryToken = 0;
 
     // --- Randomized outfit support ---
     struct RandomSlotState {
@@ -257,7 +263,9 @@ private:
         // The strongest trigger that waited: the poll replays a deferred Redress or Now as itself.
         PlayerTrigger pendingTrigger = PlayerTrigger::Automatic;
         int headwearWaits = 0;              // polls the change has waited for headgear to go back
-        bool reconcileAfterLoad = false;    // a load's reconcile waiting for the player to be dressable
+        bool reconcileAfterLoad = false;    // a reconcile waiting for the player to be dressable
+        bool reconcileWigAfterLoad = false; // load reconcile also reconciles the player's wig
+        bool pendingBeastRedress = false;   // beast-form turn-back waiting for OBody/scene safety
         Tailor::Player::PlayerWakeUp wakeUp;  // where the player woke up in their Sleep outfit
         Tailor::Player::PlayerFight fight;
         // Only the first look after a load keeps the day's random pick the save shows.

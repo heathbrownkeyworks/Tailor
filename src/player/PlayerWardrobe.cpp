@@ -583,7 +583,6 @@ namespace Tailor::Player
         snapshot.state.keptWig = _state.keptWig;
         snapshot.state.wigCopies = _state.wigCopies;
         _state = std::move(snapshot.state);
-        _state.previewActive = false;
         _chosen.clear();
         _takenOff.clear();
         return complete;
@@ -592,7 +591,10 @@ namespace Tailor::Player
     void PlayerWardrobe::DropPreview()
     {
         std::lock_guard lock(_mutex);
-        _preview.reset();
+        if (_preview) {
+            _state.previewActive = true;
+            _preview.reset();
+        }
     }
 
     bool PlayerWardrobe::IsPreviewing() const

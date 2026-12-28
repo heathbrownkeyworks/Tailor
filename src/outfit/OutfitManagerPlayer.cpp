@@ -1,6 +1,7 @@
 #include "outfit/OutfitManager.h"
 #include "DelayedTask.h"
 #include "api/ModOverrides.h"
+#include "compat/OBodyCompat.h"
 #include "compat/SKEECompat.h"
 #include "compat/SceneCompat.h"
 #include "outfit/ArmorEquipmentStatus.h"
@@ -244,7 +245,10 @@ bool OutfitManager::ConfirmPlayerCycle(RE::Actor* player, OutfitSituation situat
         const auto loaded = ResolveArmor(outfit->items);
         if (loaded.empty() || FittingPieces(player, loaded, leftOff).empty()) {
             CancelPlayerPreview(player);
-            _cycleState.reset();
+            {
+                std::lock_guard lock(_mutex);
+                _cycleState.reset();
+            }
             NotifyOutfitChanged(player);
             TailorUI::GetSingleton().ShowEquipmentWarning(player, std::format(
                 "{} was not set: {}.", outfit->name,
@@ -265,7 +269,10 @@ bool OutfitManager::ConfirmPlayerCycle(RE::Actor* player, OutfitSituation situat
     // their situation state ends now, as when the last situation is cleared.
     ModOverrides::GetSingleton().Clear(Tailor::Player::kPlayerRef);
     if (!SituationHandler::GetSingleton()->PlayerHasSituations()) SituationHandler::GetSingleton()->ForgetPlayerSituationState();
-    _cycleState.reset();
+    {
+        std::lock_guard lock(_mutex);
+        _cycleState.reset();
+    }
     NotifyOutfitChanged(player);
     if (assignments.HasAnySituation(player->GetFormID())) {
         SituationHandler::GetSingleton()->ForceApplyForSituation(player);
@@ -328,11 +335,14 @@ void OutfitManager::KeepPlayerLookForUnloadedOutfit(RE::Actor* player)
 void OutfitManager::EndPlayerCreateOutfit(RE::Actor* player)
 {
     CancelPlayerPreview(player);
-    _editOutfit.desiredItems.clear();
-    _editOutfit.crafted.clear();
-    _createSessionActor = RE::ActorHandle{};
-    _createSessionActive = false;
-    _createSessionEnding = false;
+    {
+        std::lock_guard lock(_mutex);
+        _editOutfit.desiredItems.clear();
+        _editOutfit.crafted.clear();
+        _createSessionActor = RE::ActorHandle{};
+        _createSessionActive = false;
+        _createSessionEnding = false;
+    }
     NotifyOutfitChanged(player);
     // The preview already put the exact look back, so only an outfit that no longer
     // applies (for example its sex changed while the editor was open) is re-dressed.
@@ -365,21 +375,26 @@ void OutfitManager::RedressPlayer()
     } else if (wardrobe.State().ownGearRecorded) {
         RestorePlayerOwnGear(player);
         NotifyOutfitChanged(player);
+    } else if (wardrobe.State().previewActive) {
+        wardrobe.RestoreOwnGear(player);
     }
 }
 
-void OutfitManager::ReconcilePlayerAfterLoad()
+bool OutfitManager::ReconcilePlayerAfterLoad()
 {
     // A load can come before the player's 3D is ready: the poll then runs the load's reconcile,
     // outfit and wig, once the player can be dressed.
     auto* player = RE::PlayerCharacter::GetSingleton();
     if (!Tailor::Player::CanDress(player) ||
+        SituationHandler::IsUnsafeRestoreMenuOpen() ||
         (!ModOverrides::GetSingleton().Contains(player->GetFormID()) &&
-         SceneCompat::GetSingleton().ShouldSuppressAutoDress(player))) {
-        SituationHandler::GetSingleton()->ReconcilePlayerWhenDressable();
-        return;
+         SceneCompat::GetSingleton().ShouldSuppressAutoDress(player)) ||
+        !OBodyCompat::GetSingleton().PrepareActorForAutomaticOutfitChange(player)) {
+        SituationHandler::GetSingleton()->ReconcilePlayerWhenDressable(true);
+        return false;
     }
     ReconcilePlayer();
+    return true;
 }
 
 void OutfitManager::ReconcilePlayer()
@@ -391,8 +406,10 @@ void OutfitManager::ReconcilePlayer()
         SituationHandler::GetSingleton()->ReconcilePlayerSituation(false);
         return;
     }
+    const bool uiClosed = !TailorUI::GetSingleton().IsOpen();
     if (!Tailor::Player::CanDress(player)) {
         logger::info("ReconcilePlayer: skipped because {}", WhyNotDressable(player));
+        if (uiClosed) SituationHandler::GetSingleton()->ReconcilePlayerWhenDressable(false);
         return;
     }
     const int outfitId = OutfitAssignments::GetSingleton().GetOutfitId(player->GetFormID());
@@ -400,8 +417,20 @@ void OutfitManager::ReconcilePlayer()
     const int wanted = outfit && OutfitFits(outfit->sex, GetNpcSex(player)) ? outfitId : 0;
     // The save already holds what the player wore; only a changed outfit is redressed, or the same
     // one when its pieces were edited since, in another save, or when saved mid-preview.
-    const auto state = Tailor::Player::PlayerWardrobe::GetSingleton().State();
-    if (state.previewActive || wanted != state.wornOutfitId || PlayerOutfitPiecesChanged(wanted)) RedressPlayer();
+    auto& wardrobe = Tailor::Player::PlayerWardrobe::GetSingleton();
+    const auto state = wardrobe.State();
+    if (state.previewActive || wanted != state.wornOutfitId || PlayerOutfitPiecesChanged(wanted)) {
+        if (wardrobe.IsPreviewing() ||
+            (uiClosed &&
+             (SituationHandler::IsUnsafeRestoreMenuOpen() ||
+              (!ModOverrides::GetSingleton().Contains(player->GetFormID()) &&
+               SceneCompat::GetSingleton().ShouldSuppressAutoDress(player)) ||
+              !OBodyCompat::GetSingleton().PrepareActorForAutomaticOutfitChange(player)))) {
+            SituationHandler::GetSingleton()->ReconcilePlayerWhenDressable(false);
+            return;
+        }
+        RedressPlayer();
+    }
 }
 
 bool OutfitManager::PlayerOutfitPiecesChanged(int outfitId) const
@@ -415,7 +444,7 @@ bool OutfitManager::PlayerOutfitPiecesChanged(int outfitId) const
 
 void OutfitManager::QueuePlayerEquipmentAudit(RE::Actor* player, const std::vector<RE::TESObjectARMO*>& items) const
 {
-    std::lock_guard lock(_mutex);
+    std::unique_lock lock(_mutex);
     const auto actorId = player->GetFormID();
     const auto token = ++_nextEquipmentAudit;
     // A new look, or the old one put back, supersedes any check still pending.
@@ -428,51 +457,48 @@ void OutfitManager::QueuePlayerEquipmentAudit(RE::Actor* player, const std::vect
     _equipmentAudits[actorId] = token;
     // What this dressing took off: a piece that is on again when the check runs would not come off.
     auto takenOff = Tailor::Player::PlayerWardrobe::GetSingleton().TakenOff();
+    lock.unlock();
     Tailor::Delayed::AddTask(std::chrono::milliseconds(1000),
         [this, actorId, token, expected = std::move(expected), takenOff = std::move(takenOff)]() {
-            RE::Actor* settledPlayer = nullptr;
             {
                 std::lock_guard auditLock(_mutex);
                 const auto it = _equipmentAudits.find(actorId);
                 if (it == _equipmentAudits.end() || it->second != token) return;
                 _equipmentAudits.erase(it);
-                auto* player = RE::PlayerCharacter::GetSingleton();
-                if (!player || !player->Is3DLoaded() || player->IsDead()) return;
-                if (WigManager::GetSingleton().IsWigScreen(player)) return;  // intentionally displaced equipment
-                if (!ModOverrides::GetSingleton().Contains(actorId) &&
-                    SceneCompat::GetSingleton().ShouldSuppressAutoDress(player)) {
-                    return;
-                }
-                // Helmets Hide Helmets has off are off on purpose.
-                const auto helmetsOff = SituationHelmets::GetSingleton().TakenPieces(player);
-                std::vector<std::string> notShown, stayedOn;
-                for (const auto id : expected) {
-                    auto* armor = RE::TESForm::LookupByID<RE::TESObjectARMO>(id);
-                    if (armor && std::ranges::find(helmetsOff, armor) != helmetsOff.end()) continue;
-                    const auto status = Tailor::Outfits::InspectArmorEquipment(player, armor);
-                    if (status.worn && status.compatibleModel && status.attached && status.graphVisible) continue;
-                    if (status.worn && status.compatibleModel && status.attached &&
-                        armor && armor->IsShield() && SituationWeapons::GetSingleton().IsHidingShield(actorId)) continue;
-                    notShown.emplace_back(armor ? armor->GetName() : "an unloaded piece");
-                    logger::warn("Player equipment: armor={:08X} name='{}' worn={} compatibleModel={} attached={} graphVisible={}",
-                        id, armor ? armor->GetName() : "unresolved", status.worn, status.compatibleModel,
-                        status.attached, status.graphVisible);
-                }
-                for (const auto form : Tailor::Player::PlayerWardrobe::GetSingleton().WornForms(player, takenOff)) {
-                    auto* armor = RE::TESForm::LookupByID<RE::TESObjectARMO>(form);
-                    stayedOn.emplace_back(armor ? armor->GetName() : "an unloaded piece");
-                    logger::warn("Player equipment: armor={:08X} name='{}' is on again after the dressing took it off",
-                        form, armor ? armor->GetName() : "unresolved");
-                }
-                logger::info("Player equipment audit: {} requested pieces, {} incomplete, {} back on after settling",
-                    expected.size(), notShown.size(), stayedOn.size());
-                if (const auto warning = Tailor::Player::EquipmentWarning(notShown, stayedOn); !warning.empty()) {
-                    TailorUI::GetSingleton().ShowEquipmentWarning(player, warning);
-                }
-                settledPlayer = player;
             }
-            if (settledPlayer) {
-                SKEECompat::GetSingleton().ApplyBodyMorphs(settledPlayer);
+            auto* player = RE::PlayerCharacter::GetSingleton();
+            if (!Tailor::Player::CanDress(player)) return;
+            if (WigManager::GetSingleton().IsWigScreen(player)) return;  // intentionally displaced equipment
+            if (!ModOverrides::GetSingleton().Contains(actorId) &&
+                SceneCompat::GetSingleton().ShouldSuppressAutoDress(player)) {
+                return;
             }
+            // Helmets Hide Helmets has off are off on purpose.
+            const auto helmetsOff = SituationHelmets::GetSingleton().TakenPieces(player);
+            std::vector<std::string> notShown, stayedOn;
+            for (const auto id : expected) {
+                auto* armor = RE::TESForm::LookupByID<RE::TESObjectARMO>(id);
+                if (armor && std::ranges::find(helmetsOff, armor) != helmetsOff.end()) continue;
+                const auto status = Tailor::Outfits::InspectArmorEquipment(player, armor);
+                if (status.worn && status.compatibleModel && status.attached && status.graphVisible) continue;
+                if (status.worn && status.compatibleModel && status.attached &&
+                    armor && armor->IsShield() && SituationWeapons::GetSingleton().IsHidingShield(actorId)) continue;
+                notShown.emplace_back(armor ? armor->GetName() : "an unloaded piece");
+                logger::warn("Player equipment: armor={:08X} name='{}' worn={} compatibleModel={} attached={} graphVisible={}",
+                    id, armor ? armor->GetName() : "unresolved", status.worn, status.compatibleModel,
+                    status.attached, status.graphVisible);
+            }
+            for (const auto form : Tailor::Player::PlayerWardrobe::GetSingleton().WornForms(player, takenOff)) {
+                auto* armor = RE::TESForm::LookupByID<RE::TESObjectARMO>(form);
+                stayedOn.emplace_back(armor ? armor->GetName() : "an unloaded piece");
+                logger::warn("Player equipment: armor={:08X} name='{}' is on again after the dressing took it off",
+                    form, armor ? armor->GetName() : "unresolved");
+            }
+            logger::info("Player equipment audit: {} requested pieces, {} incomplete, {} back on after settling",
+                expected.size(), notShown.size(), stayedOn.size());
+            if (const auto warning = Tailor::Player::EquipmentWarning(notShown, stayedOn); !warning.empty()) {
+                TailorUI::GetSingleton().ShowEquipmentWarning(player, warning);
+            }
+            SKEECompat::GetSingleton().ApplyBodyMorphsSafe(player->GetHandle());
         });
 }

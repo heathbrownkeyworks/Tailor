@@ -43,10 +43,12 @@ public:
     // as soon as the thread wakes. Jobs due at the same moment run in the order they were added.
     void After(Clock::duration delay, Job job)
     {
+        if (!job) return;
         {
             std::lock_guard lock(_mutex);
-            _jobs.emplace(Key{ Clock::now() + delay, _added++ }, std::move(job));
+            if (_stopping) return;
             if (!_thread.joinable()) _thread = std::thread([this]() { Run(); });
+            _jobs.emplace(Key{ Clock::now() + delay, _added++ }, std::move(job));
         }
         _wake.notify_all();
     }
@@ -70,7 +72,16 @@ private:
             auto job = std::move(_jobs.begin()->second);
             _jobs.erase(_jobs.begin());
             lock.unlock();
-            job();
+            if (job) {
+                try {
+                    job();
+                } catch (...) {
+                }
+                try {
+                    job = nullptr;
+                } catch (...) {
+                }
+            }
             lock.lock();
         }
     }

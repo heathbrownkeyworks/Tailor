@@ -74,21 +74,39 @@ static void OnDataLoaded()
     logger::info("Tailor systems initialized");
 }
 
-static void OnPostLoadGame()
+static void OnPostLoadGame(bool loadSucceeded)
 {
     const auto generation = sGameLoadGeneration.load();
-    SKSE::GetTaskInterface()->AddTask([generation]() {
-        if (generation != sGameLoadGeneration.load()) return;
-        OBodyCompat::GetSingleton().OnPostLoadGame();
-        SceneCompat::GetSingleton().ResetForGameLoad();
-        WigManager::GetSingleton().SetRecoveryEnabled(true);
-        PowerHandler::GrantTailorPower();
-        OutfitManager::GetSingleton().ReApplyAllAssignments();  // outfits first
-        WigManager::GetSingleton().ReEquipAllAssignments();     // then wigs (order matters)
-        OutfitManager::GetSingleton().ReconcilePlayerAfterLoad();  // then the player
-        WigManager::GetSingleton().ReconcilePlayerWig();           // and the player's wig
-        Tailor::Player::PlayerPack::GetSingleton().GiveBackLoaded();  // pieces held when this game was saved
-        SituationHandler::GetSingleton()->StartSleepMonitoring();
+    auto* tasks = SKSE::GetTaskInterface();
+    if (!tasks) return;
+    tasks->AddTask([generation, loadSucceeded]() {
+        try {
+            if (generation != sGameLoadGeneration.load()) return;
+            if (!loadSucceeded) {
+                auto* ui = RE::UI::GetSingleton();
+                if (ui && ui->IsMenuOpen(RE::MainMenu::MENU_NAME)) {
+                    return;
+                }
+            }
+            OBodyCompat::GetSingleton().OnPostLoadGame();
+            SceneCompat::GetSingleton().ResetForGameLoad();
+            WigManager::GetSingleton().SetRecoveryEnabled(true);
+            PowerHandler::GrantTailorPower();
+            OutfitManager::GetSingleton().ReApplyAllAssignments();  // outfits first
+            WigManager::GetSingleton().ReEquipAllAssignments();     // then wigs (order matters)
+            if (OutfitManager::GetSingleton().ReconcilePlayerAfterLoad()) {  // then the player
+                WigManager::GetSingleton().ReconcilePlayerWig();             // and the player's wig
+            }
+            Tailor::Player::PlayerPack::GetSingleton().GiveBackLoaded();  // pieces held when this game was saved
+            if (!loadSucceeded) {
+                Tailor::Player::PlayerPack::GetSingleton().PutBackAll();
+            }
+            SituationHandler::GetSingleton()->StartSleepMonitoring();
+        } catch (const std::exception& e) {
+            logger::error("Tailor: uncaught exception in OnPostLoadGame task: {}", e.what());
+        } catch (...) {
+            logger::error("Tailor: unknown exception in OnPostLoadGame task");
+        }
     });
 }
 
@@ -108,59 +126,76 @@ static void OnPreLoadGame()
 
 static void SKSEMessageHandler(SKSE::MessagingInterface::Message* message)
 {
-    switch (message->type) {
-    case SKSE::MessagingInterface::kPostLoad:
-        SmoothCamCompat::GetSingleton().RegisterInterfaceListener();
-        break;
-    case SKSE::MessagingInterface::kPostPostLoad:
-        OBodyCompat::GetSingleton().RequestAPI();
-        SKEECompat::GetSingleton().RequestAPI();
-        SceneCompat::GetSingleton().RequestAPI();
-        SmoothCamCompat::GetSingleton().RequestAPI();
-        break;
-    case SKSE::MessagingInterface::kDataLoaded:
-        // A failure while Tailor loads is logged and never thrown into the game. OnDataLoaded's body is left as it is:
-        // its order is pinned, and LifecycleRegressionTests slices it at four spaces.
-        try {
-            OnDataLoaded();
-        } catch (const std::exception& e) {
-            logger::critical("Tailor: loading stopped early, so Tailor is only partly loaded this session: {}", e.what());
-        } catch (...) {
-            logger::critical("Tailor: loading stopped early on an unknown error, so Tailor is only partly loaded this session");
-        }
-        break;
-    case SKSE::MessagingInterface::kPreLoadGame:
-        OnPreLoadGame();
-        break;
-    case SKSE::MessagingInterface::kPostLoadGame:
-        OnPostLoadGame();
-        break;
-    case SKSE::MessagingInterface::kNewGame: {
-        const auto generation = sGameLoadGeneration.fetch_add(1) + 1;
-        WigManager::GetSingleton().SetRecoveryEnabled(false);
-        TailorUI::GetSingleton().CloseForLifecycle(Tailor::Preview::EndReason::NewGame);
-        WigManager::GetSingleton().ClearHeadwearForGameLoad();
-        SKEECompat::GetSingleton().ResetForGameLoad();
-        SceneCompat::GetSingleton().ResetForGameLoad();
-        CellHandler::InvalidatePendingOutfitTasks();
-        SituationHandler::GetSingleton()->ResetForGameLoad();
-        OutfitManager::GetSingleton().PrepareForGameLoad();
-        // Run after this message dispatch so OBody can finish its own new-game
-        // transition first. OBody may remain ready and emit no new callback.
-        SKSE::GetTaskInterface()->AddTask([generation]() {
-            if (generation != sGameLoadGeneration.load()) return;
+    if (!message) return;
+    try {
+        switch (message->type) {
+        case SKSE::MessagingInterface::kPostLoad:
+            SmoothCamCompat::GetSingleton().RegisterInterfaceListener();
+            break;
+        case SKSE::MessagingInterface::kPostPostLoad:
+            OBodyCompat::GetSingleton().RequestAPI();
+            SKEECompat::GetSingleton().RequestAPI();
+            SceneCompat::GetSingleton().RequestAPI();
+            SmoothCamCompat::GetSingleton().RequestAPI();
+            break;
+        case SKSE::MessagingInterface::kDataLoaded:
+            // A failure while Tailor loads is logged and never thrown into the game. OnDataLoaded's body is left as it is:
+            // its order is pinned, and LifecycleRegressionTests slices it at four spaces.
+            try {
+                OnDataLoaded();
+            } catch (const std::exception& e) {
+                logger::critical("Tailor: loading stopped early, so Tailor is only partly loaded this session: {}", e.what());
+            } catch (...) {
+                logger::critical("Tailor: loading stopped early on an unknown error, so Tailor is only partly loaded this session");
+            }
+            break;
+        case SKSE::MessagingInterface::kPreLoadGame:
+            OnPreLoadGame();
+            break;
+        case SKSE::MessagingInterface::kPostLoadGame:
+            OnPostLoadGame(message->data != nullptr);
+            break;
+        case SKSE::MessagingInterface::kNewGame: {
+            const auto generation = sGameLoadGeneration.fetch_add(1) + 1;
+            WigManager::GetSingleton().SetRecoveryEnabled(false);
+            TailorUI::GetSingleton().CloseForLifecycle(Tailor::Preview::EndReason::NewGame);
+            WigManager::GetSingleton().ClearHeadwearForGameLoad();
+            OBodyCompat::GetSingleton().OnPreNewGame();
+            SKEECompat::GetSingleton().ResetForGameLoad();
             SceneCompat::GetSingleton().ResetForGameLoad();
-            WigManager::GetSingleton().SetRecoveryEnabled(true);
-            OBodyCompat::GetSingleton().OnNewGame();
-            PowerHandler::GrantTailorPower();
-            OutfitManager::GetSingleton().ReApplyAllAssignments();
-            WigManager::GetSingleton().ReEquipAllAssignments();
-            OutfitManager::GetSingleton().ReconcilePlayerAfterLoad();
-            WigManager::GetSingleton().ReconcilePlayerWig();
-            SituationHandler::GetSingleton()->StartSleepMonitoring();
-        });
-        break;
-    }
+            CellHandler::InvalidatePendingOutfitTasks();
+            SituationHandler::GetSingleton()->ResetForGameLoad();
+            OutfitManager::GetSingleton().PrepareForGameLoad();
+            // Run after this message dispatch so OBody can finish its own new-game
+            // transition first. OBody may remain ready and emit no new callback.
+            if (auto* tasks = SKSE::GetTaskInterface()) {
+                tasks->AddTask([generation]() {
+                    try {
+                        if (generation != sGameLoadGeneration.load()) return;
+                        SceneCompat::GetSingleton().ResetForGameLoad();
+                        WigManager::GetSingleton().SetRecoveryEnabled(true);
+                        OBodyCompat::GetSingleton().OnNewGame();
+                        PowerHandler::GrantTailorPower();
+                        OutfitManager::GetSingleton().ReApplyAllAssignments();
+                        WigManager::GetSingleton().ReEquipAllAssignments();
+                        if (OutfitManager::GetSingleton().ReconcilePlayerAfterLoad()) {
+                            WigManager::GetSingleton().ReconcilePlayerWig();
+                        }
+                        SituationHandler::GetSingleton()->StartSleepMonitoring();
+                    } catch (const std::exception& e) {
+                        logger::error("Tailor: uncaught exception in kNewGame task: {}", e.what());
+                    } catch (...) {
+                        logger::error("Tailor: unknown exception in kNewGame task");
+                    }
+                });
+            }
+            break;
+        }
+        }
+    } catch (const std::exception& e) {
+        logger::error("Tailor: uncaught exception in SKSEMessageHandler (type={}): {}", message->type, e.what());
+    } catch (...) {
+        logger::error("Tailor: unknown exception in SKSEMessageHandler (type={})", message->type);
     }
 }
 
